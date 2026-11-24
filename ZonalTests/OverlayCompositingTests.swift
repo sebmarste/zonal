@@ -19,20 +19,33 @@ final class OverlayCompositingTests: XCTestCase {
         let frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
         let builtIn = DisplaySnapshot.Display(id: 1, frame: frame, visibleFrame: frame, scale: 2,
                                               name: "Built-in", isBuiltIn: true)
-        let external = DisplaySnapshot.Display(id: 2, frame: frame, visibleFrame: frame, scale: 1,
+        let externalFrame = CGRect(x: 1920, y: 0, width: 2560, height: 1080)
+        let external = DisplaySnapshot.Display(id: 2, frame: externalFrame, visibleFrame: externalFrame, scale: 1,
                                                 name: "External Display")
         config.profiles[0].setupBindings = [builtIn, external].map {
             profileManager.setupBinding(for: DisplaySnapshot(displays: [$0]))
         }
         config.profiles[0].displayRoles = profileManager.roles(for: DisplaySnapshot(displays: [builtIn]))
+        let snapshot = DisplaySnapshot(displays: [builtIn, external])
+        var dual = config.profiles[0]
+        dual.id = "dual"
+        dual.name = "Dual Display"
+        dual.setupBindings = [profileManager.setupBinding(for: snapshot)]
+        dual.displayRoles = profileManager.roles(for: snapshot)
+        dual.zones[0].displayRoleID = dual.displayRoles[0].id
+        dual.zones.append(Zone(id: .left, name: "Notes", frame: .full, displayRoleID: dual.displayRoles[1].id))
+        dual.zoneAppearance = ProfileZoneAppearance(presentation: .tabFrame, tabBorderWidth: 4)
+        config.profiles.append(dual)
         config.windowDefaultZoneRules = [WindowDefaultZoneRule(bundleIdentifier: "com.apple.finder", zoneID: config.profiles[0].mainZoneID)]
         config.excludedBundleIdentifiers = ["com.apple.Safari"]
         XCTAssertTrue(store.saveConfiguration(config))
         let output = URL(fileURLWithPath: "/tmp/zonal-settings-previews", isDirectory: true)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         for section in SettingsSection.allCases {
-            let host = NSHostingView(rootView: SettingsView(store: store, initialSection: section))
-            host.frame = CGRect(x: 0, y: 0, width: 1100, height: section == .general ? 1800 : 780)
+            let host = NSHostingView(rootView: SettingsView(store: store, initialSection: section,
+                displayProvider: FixedDisplayProvider(snapshot: snapshot)))
+            let height: CGFloat = section == .general || section == .profiles ? 1800 : 780
+            host.frame = CGRect(x: 0, y: 0, width: 1100, height: height)
             let window = NSWindow(contentRect: host.frame, styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = host

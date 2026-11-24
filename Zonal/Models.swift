@@ -96,19 +96,22 @@ private extension Double {
     }
 }
 
-enum ZonePresentationOption: String, CaseIterable {
+enum ZonePresentationOption: String, Codable, CaseIterable {
     case overlap = "Overlap"
     case peekStack = "Peek stack"
     case tabShelf = "Tab shelf"
     case tabFrame = "Tab frame"
 
     init(zone: Zone) {
-        switch zone.windowPresentation {
+        switch zone.windowPresentation ?? .overlap {
         case .overlap: self = .overlap
         case .peekStack: self = .peekStack
         case .tabs: self = zone.tabStyle == .shelf ? .tabShelf : .tabFrame
         }
     }
+
+    var isTabbed: Bool { self == .tabShelf || self == .tabFrame }
+    var tabStyle: ZoneTabStyle { self == .tabShelf ? .shelf : .frame }
 
     func apply(to zone: inout Zone) {
         switch self {
@@ -176,22 +179,22 @@ struct Zone: Codable, Equatable, Identifiable {
     var name: String
     var frame: NormalizedFrame
     var displayRoleID: DisplayRoleID?
-    var windowPresentation: ZoneWindowPresentation
-    var peekWidth: Double
-    var peekDirection: ZonePeekDirection
+    var windowPresentation: ZoneWindowPresentation?
+    var peekWidth: Double?
+    var peekDirection: ZonePeekDirection?
     var tabStyle: ZoneTabStyle
-    var tabBorderWidth: Double
+    var tabBorderWidth: Double?
 
     init(
         id: ZoneID,
         name: String,
         frame: NormalizedFrame,
         displayRoleID: DisplayRoleID? = nil,
-        windowPresentation: ZoneWindowPresentation = .overlap,
-        peekWidth: Double = 48,
-        peekDirection: ZonePeekDirection = .left,
+        windowPresentation: ZoneWindowPresentation? = nil,
+        peekWidth: Double? = nil,
+        peekDirection: ZonePeekDirection? = nil,
         tabStyle: ZoneTabStyle = .frame,
-        tabBorderWidth: Double = ZoneTabMetrics.defaultBorderWidth
+        tabBorderWidth: Double? = nil
     ) {
         self.id = id
         self.name = name
@@ -201,7 +204,7 @@ struct Zone: Codable, Equatable, Identifiable {
         self.peekWidth = peekWidth
         self.peekDirection = peekDirection
         self.tabStyle = tabStyle
-        self.tabBorderWidth = ZoneTabMetrics.clampedBorderWidth(tabBorderWidth)
+        self.tabBorderWidth = tabBorderWidth.map(ZoneTabMetrics.clampedBorderWidth)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -213,21 +216,67 @@ struct Zone: Codable, Equatable, Identifiable {
         case peekWidth, peekDirection, tabStyle, tabBorderWidth
     }
 
+    private enum InheritedField: String, Codable {
+        case presentation, tabBorderWidth, peekWidth, peekDirection
+    }
+
+    private enum InheritanceKey: String, CodingKey {
+        case inheritedAppearance
+    }
+
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(ZoneID.self, forKey: .id)
         name = try container.decode(String.self, forKey: .name)
         frame = try container.decode(NormalizedFrame.self, forKey: .frame)
         displayRoleID = try container.decodeIfPresent(DisplayRoleID.self, forKey: .displayRoleID)
-        windowPresentation = try container.decode(
-            ZoneWindowPresentation.self,
-            forKey: .windowPresentation
-        )
-        peekWidth = min(160, max(8, try container.decode(Double.self, forKey: .peekWidth)))
-        peekDirection = try container.decode(ZonePeekDirection.self, forKey: .peekDirection)
+        windowPresentation = try container.decodeIfPresent(ZoneWindowPresentation.self, forKey: .windowPresentation)
+        peekWidth = try container.decodeIfPresent(Double.self, forKey: .peekWidth)
+            .map { min(160, max(8, $0)) }
+        peekDirection = try container.decodeIfPresent(ZonePeekDirection.self, forKey: .peekDirection)
         tabStyle = try container.decode(ZoneTabStyle.self, forKey: .tabStyle)
-        tabBorderWidth = ZoneTabMetrics.clampedBorderWidth(
-            try container.decode(Double.self, forKey: .tabBorderWidth))
+        tabBorderWidth = try container.decodeIfPresent(Double.self, forKey: .tabBorderWidth)
+            .map(ZoneTabMetrics.clampedBorderWidth)
+        let inheritance = try decoder.container(keyedBy: InheritanceKey.self)
+        for field in try inheritance.decodeIfPresent([InheritedField].self, forKey: .inheritedAppearance) ?? [] {
+            switch field {
+            case .presentation: useProfilePresentation()
+            case .tabBorderWidth: tabBorderWidth = nil
+            case .peekWidth: peekWidth = nil
+            case .peekDirection: peekDirection = nil
+            }
+        }
+    }
+
+    mutating func useProfilePresentation() {
+        windowPresentation = nil
+        tabStyle = .frame
+    }
+
+    struct ProfileArchive: Encodable {
+        var zone: Zone
+        var appearance: ProfileZoneAppearance
+
+        func encode(to encoder: Encoder) throws {
+            // Older builds read the resolved values directly. The markers preserve inheritance for newer builds.
+            var stored = zone
+            var inherited: [InheritedField] = []
+            if zone.windowPresentation == nil {
+                appearance.presentation.apply(to: &stored)
+                inherited.append(.presentation)
+            }
+            if zone.tabBorderWidth == nil { inherited.append(.tabBorderWidth) }
+            if zone.peekWidth == nil { inherited.append(.peekWidth) }
+            if zone.peekDirection == nil { inherited.append(.peekDirection) }
+            stored.tabBorderWidth = appearance.tabBorderWidth
+            stored.peekWidth = appearance.peekWidth
+            stored.peekDirection = appearance.peekDirection
+            try stored.encode(to: encoder)
+            if !inherited.isEmpty {
+                var inheritance = encoder.container(keyedBy: InheritanceKey.self)
+                try inheritance.encode(inherited, forKey: .inheritedAppearance)
+            }
+        }
     }
 }
 
@@ -293,6 +342,35 @@ struct ProfileTabAppearance: Codable, Equatable {
     var systemControls: SystemControlSettings? = nil
 }
 
+struct ProfileZoneAppearance: Codable, Equatable {
+    var presentation: ZonePresentationOption = .overlap
+    var tabBorderWidth = ZoneTabMetrics.defaultBorderWidth
+    var peekWidth: Double = 48
+    var peekDirection: ZonePeekDirection = .left
+}
+
+enum NativeMenuBarPreference: String, Codable, CaseIterable, Identifiable {
+    case system, autoHide, alwaysShow
+
+    var id: Self { self }
+
+    var title: String {
+        switch self {
+        case .system: "Use macOS setting"
+        case .autoHide: "Auto-hide on desktop"
+        case .alwaysShow: "Always show on desktop"
+        }
+    }
+
+    var desktopAutoHide: Bool? {
+        switch self {
+        case .system: nil
+        case .autoHide: true
+        case .alwaysShow: false
+        }
+    }
+}
+
 struct DisplayProfile: Codable, Equatable, Identifiable {
     var id: String
     var name: String
@@ -301,7 +379,9 @@ struct DisplayProfile: Codable, Equatable, Identifiable {
     var displayRoles: [DisplayRole]
     var zones: [Zone]
     var zoneSpacing: Double
+    var zoneAppearance: ProfileZoneAppearance
     var tabAppearance: ProfileTabAppearance?
+    var nativeMenuBarPreference: NativeMenuBarPreference?
 
     static let zoneSpacingRange: ClosedRange<Double> = 0...32
 
@@ -313,7 +393,9 @@ struct DisplayProfile: Codable, Equatable, Identifiable {
         displayRoles: [DisplayRole] = [],
         zones: [Zone],
         zoneSpacing: Double = 0,
-        tabAppearance: ProfileTabAppearance? = nil
+        zoneAppearance: ProfileZoneAppearance = ProfileZoneAppearance(),
+        tabAppearance: ProfileTabAppearance? = nil,
+        nativeMenuBarPreference: NativeMenuBarPreference? = nil
     ) {
         self.id = id
         self.name = name
@@ -322,11 +404,13 @@ struct DisplayProfile: Codable, Equatable, Identifiable {
         self.displayRoles = displayRoles
         self.zones = zones
         self.tabAppearance = tabAppearance
+        self.nativeMenuBarPreference = nativeMenuBarPreference
         self.zoneSpacing = zoneSpacing
+        self.zoneAppearance = zoneAppearance
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, mainZoneID, setupBindings, displayRoles, zones, zoneSpacing, tabAppearance
+        case id, name, mainZoneID, setupBindings, displayRoles, zones, zoneSpacing, zoneAppearance, tabAppearance, nativeMenuBarPreference
     }
 
     init(from decoder: Decoder) throws {
@@ -338,7 +422,66 @@ struct DisplayProfile: Codable, Equatable, Identifiable {
         displayRoles = try values.decode([DisplayRole].self, forKey: .displayRoles)
         zones = try values.decode([Zone].self, forKey: .zones)
         tabAppearance = try values.decodeIfPresent(ProfileTabAppearance.self, forKey: .tabAppearance)
+        nativeMenuBarPreference = try values.decodeIfPresent(NativeMenuBarPreference.self, forKey: .nativeMenuBarPreference)
         zoneSpacing = try values.decodeIfPresent(Double.self, forKey: .zoneSpacing) ?? 0
+        if values.contains(.zoneAppearance) {
+            zoneAppearance = try values.decode(ProfileZoneAppearance.self, forKey: .zoneAppearance)
+        } else {
+            zoneAppearance = ProfileZoneAppearance()
+            guard zones.allSatisfy({
+                $0.windowPresentation != nil && $0.tabBorderWidth != nil && $0.peekWidth != nil && $0.peekDirection != nil
+            }) else {
+                throw DecodingError.dataCorruptedError(forKey: .zones, in: values,
+                    debugDescription: "A profile without zone defaults must include each zone’s appearance settings.")
+            }
+            inheritCommonZoneAppearance()
+        }
+    }
+
+    func appearance(for zone: Zone) -> ProfileZoneAppearance {
+        ProfileZoneAppearance(
+            presentation: zone.windowPresentation == nil ? zoneAppearance.presentation : ZonePresentationOption(zone: zone),
+            tabBorderWidth: zone.tabBorderWidth ?? zoneAppearance.tabBorderWidth,
+            peekWidth: zone.peekWidth ?? zoneAppearance.peekWidth,
+            peekDirection: zone.peekDirection ?? zoneAppearance.peekDirection
+        )
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: CodingKeys.self)
+        try values.encode(id, forKey: .id)
+        try values.encode(name, forKey: .name)
+        try values.encode(mainZoneID, forKey: .mainZoneID)
+        try values.encode(setupBindings, forKey: .setupBindings)
+        try values.encode(displayRoles, forKey: .displayRoles)
+        try values.encode(zones.map { Zone.ProfileArchive(zone: $0, appearance: appearance(for: $0)) }, forKey: .zones)
+        try values.encode(zoneSpacing, forKey: .zoneSpacing)
+        try values.encode(zoneAppearance, forKey: .zoneAppearance)
+        try values.encodeIfPresent(tabAppearance, forKey: .tabAppearance)
+        try values.encodeIfPresent(nativeMenuBarPreference, forKey: .nativeMenuBarPreference)
+    }
+
+    private mutating func inheritCommonZoneAppearance() {
+        // In the existing format each zone stores its own values. Prefer the main zone on ties.
+        let ordered = zones.filter { $0.id == mainZoneID } + zones.filter { $0.id != mainZoneID }
+        func mostCommon<Value: Hashable>(_ values: [Value], fallback: Value) -> Value {
+            let counts = Dictionary(grouping: values, by: { $0 }).mapValues(\.count)
+            return values.reduce(fallback) { best, value in
+                counts[value, default: 0] > counts[best, default: 0] ? value : best
+            }
+        }
+        zoneAppearance = ProfileZoneAppearance(
+            presentation: mostCommon(ordered.map(ZonePresentationOption.init), fallback: ordered.first.map(ZonePresentationOption.init) ?? .overlap),
+            tabBorderWidth: mostCommon(ordered.compactMap(\.tabBorderWidth), fallback: ordered.first?.tabBorderWidth ?? ZoneTabMetrics.defaultBorderWidth),
+            peekWidth: mostCommon(ordered.compactMap(\.peekWidth), fallback: ordered.first?.peekWidth ?? 48),
+            peekDirection: mostCommon(ordered.compactMap(\.peekDirection), fallback: ordered.first?.peekDirection ?? .left)
+        )
+        for index in zones.indices {
+            if ZonePresentationOption(zone: zones[index]) == zoneAppearance.presentation { zones[index].useProfilePresentation() }
+            if zones[index].tabBorderWidth == zoneAppearance.tabBorderWidth { zones[index].tabBorderWidth = nil }
+            if zones[index].peekWidth == zoneAppearance.peekWidth { zones[index].peekWidth = nil }
+            if zones[index].peekDirection == zoneAppearance.peekDirection { zones[index].peekDirection = nil }
+        }
     }
 }
 
@@ -577,9 +720,15 @@ struct DisplaySnapshot: Codable, Equatable {
         var name: String = "Display"
         var rotation: Double = 0
         var isBuiltIn: Bool = false
+        var menuBarAutoHides: Bool? = nil
+        var menuBarHeight: CGFloat? = nil
+        var notchAreas: [CGRect]? = nil
+        var notchDepth: CGFloat? = nil
 
         var placementFrame: CGRect {
-            visibleFrame
+            let top = max(visibleFrame.minY, frame.minY + (notchDepth ?? 0))
+            return CGRect(x: visibleFrame.minX, y: top, width: visibleFrame.width,
+                          height: max(1, visibleFrame.maxY - top))
         }
 
         var descriptor: DisplayDescriptor {

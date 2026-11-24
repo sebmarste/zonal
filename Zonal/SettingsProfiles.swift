@@ -10,10 +10,6 @@ extension SettingsView {
                     zoneID: zone.id,
                     name: zoneNameBinding(zoneID: zone.id),
                     isMain: mainZoneBinding(zoneID: zone.id),
-                    presentation: zonePresentationBinding(zoneID: zone.id),
-                    peekWidth: zoneOptionBinding(zoneID: zone.id, keyPath: \.peekWidth, fallback: 48),
-                    peekDirection: zoneOptionBinding(zoneID: zone.id, keyPath: \.peekDirection, fallback: .left),
-                    tabBorderWidth: zoneOptionBinding(zoneID: zone.id, keyPath: \.tabBorderWidth, fallback: ZoneTabMetrics.defaultBorderWidth),
                     canDelete: zoneCatalog.count > 1,
                     select: { selectedZoneID = zone.id },
                     moveBefore: { movingZoneID in moveZone(movingZoneID, before: zone.id) },
@@ -34,7 +30,8 @@ extension SettingsView {
 
     var profilesSection: some View {
         let runtimeSnapshot = profileManager.currentSnapshot()
-        let matchedProfileID = profileManager.matchedProfile(for: runtimeSnapshot)?.id
+        let matchedProfile = profileManager.matchedProfile(for: runtimeSnapshot)
+        let matchedProfileID = matchedProfile?.id
         return VStack(alignment: .leading, spacing: 12) {
             Panel(maxHeight: false) {
                 HStack {
@@ -74,40 +71,19 @@ extension SettingsView {
                     }
                 }
 
-                Divider()
-                HStack(spacing: 14) {
-                    Label(
-                        "Editing: \(selectedProfile?.name ?? "None")",
-                        systemImage: "pencil"
-                    )
-                    Spacer()
-                    Label(
-                        "Current profile: \(profileManager.matchedProfile(for: runtimeSnapshot)?.name ?? "No match")",
-                        systemImage: "display"
-                    )
-                    .foregroundStyle(matchedProfileID == nil ? .orange : .secondary)
-                }
-                .font(.caption)
             }
 
-            if let profileIndex = selectedProfileIndex {
-                profileAppearanceSection(profileIndex)
-            }
-
-            Panel(padding: 0) {
-                if let profileIndex = selectedProfileIndex {
+            if let index = selectedProfileIndex {
+                profileAppearanceSection(index, isMatched: configuration.profiles[index].id == matchedProfileID)
+                Panel(padding: 0, maxHeight: false) {
                     ProfileLayoutEditor(
-                        profile: profileBinding(profileIndex),
+                        profile: profileBinding(index),
                         selectedZoneID: $selectedZoneID,
-                        mainZoneID: configuration.profiles[profileIndex].mainZoneID,
                         commit: { persist() }
                     )
-                } else {
-                    ContentUnavailableView("No Profile", systemImage: "display", description: Text("Create a profile to place zones."))
-                        .frame(maxWidth: .infinity, minHeight: 420)
+                    .id(configuration.profiles[index].id)
                 }
             }
-            .frame(minHeight: 500)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -126,64 +102,116 @@ extension SettingsView {
             })
     }
 
-    func profileAppearanceSection(_ index: Int) -> some View {
-        Panel(maxHeight: false) {
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Appearance · \(configuration.profiles[index].name)").font(.headline)
-                Text("These settings belong to the profile being edited. Applying the profile restores its spacing and tab appearance.")
-                    .font(.caption).foregroundStyle(.secondary)
-                HStack {
-                    Text("Zone spacing")
-                    Slider(value: $configuration.profiles[index].zoneSpacing, in: DisplayProfile.zoneSpacingRange, step: 1,
-                        onEditingChanged: { editing in if !editing { persist() } })
-                        .accessibilityLabel("Zone spacing")
-                    TextField("Points", value: Binding(get: { configuration.profiles[index].zoneSpacing }, set: { value in
-                        guard value.isFinite else { return }
-                        configuration.profiles[index].zoneSpacing = min(DisplayProfile.zoneSpacingRange.upperBound, max(0, value.rounded()))
-                        persist()
-                    }), format: .number).frame(width: 44)
-                    Text("pt").foregroundStyle(.secondary)
+    func profileAppearanceSection(_ index: Int, isMatched: Bool) -> some View {
+        let profile = configuration.profiles[index]
+        let presentations = profile.zones.map { profile.appearance(for: $0).presentation } + [profile.zoneAppearance.presentation]
+        let tabs = configuration.tabAppearance(for: profile)
+        let controlsEnabled = tabs.systemControls?.isEnabled ?? false
+        return VStack(alignment: .leading, spacing: 12) {
+            Text("Appearance · \(profile.name)").font(.title3.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+
+            Panel(maxHeight: false) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Zone defaults").font(.headline)
+                    Picker("Zone type", selection: profileZoneBinding(index, \.presentation)) {
+                        ForEach(ZonePresentationOption.allCases, id: \.self) { option in
+                            Text(option.rawValue).tag(option)
+                        }
+                    }
+                    if presentations.contains(.tabFrame) {
+                        FrameBorderControl(width: $configuration.profiles[index].zoneAppearance.tabBorderWidth,
+                                           commit: { persist() })
+                    }
+                    if presentations.contains(.peekStack) {
+                        ZonePeekControls(width: $configuration.profiles[index].zoneAppearance.peekWidth,
+                                         direction: $configuration.profiles[index].zoneAppearance.peekDirection,
+                                         commit: { persist() })
+                    }
+                    HStack {
+                        Text("Zone spacing")
+                        Slider(value: $configuration.profiles[index].zoneSpacing, in: DisplayProfile.zoneSpacingRange, step: 1,
+                               onEditingChanged: { editing in if !editing { persist() } })
+                            .accessibilityLabel("Zone spacing")
+                        TextField("Points", value: Binding(get: { configuration.profiles[index].zoneSpacing }, set: { value in
+                            guard value.isFinite else { return }
+                            configuration.profiles[index].zoneSpacing = min(DisplayProfile.zoneSpacingRange.upperBound, max(0, value.rounded()))
+                            persist()
+                        }), format: .number).frame(width: 44)
+                        Text("pt").foregroundStyle(.secondary)
+                    }
+                    Text("Defaults apply to every zone in this profile. Set exceptions in the layout editor below.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
-                Text("Space between fitted zones and around the display. Custom-sized windows retain their saved positions.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Divider()
-                Picker("Tab edge", selection: profileTabBinding(index, \.edge)) {
-                    ForEach(ZoneTabEdge.allCases) { Text($0.title).tag($0) }
+            }
+
+            Panel(maxHeight: false) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("Tab bar").font(.headline)
+                    Picker("Tab edge", selection: profileTabBinding(index, \.edge)) {
+                        ForEach(ZoneTabEdge.allCases) { Text($0.title).tag($0) }
+                    }
+                    Picker("Tab labels", selection: profileTabBinding(index, \.showsNames)) {
+                        Text("Icons and full names").tag(true)
+                        Text("Icons only").tag(false)
+                    }
+                    Picker("Overlapping zone tabs", selection: profileTabBinding(index, \.overlappingTabs)) {
+                        ForEach(OverlappingZoneTabs.allCases) { Text($0.title).tag($0) }
+                    }
+                    Text("Zones with identical frames on the same display share the main zone’s tab appearance when it has tabs enabled.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Divider()
+                    Toggle("Show clock in main tab bar", isOn: profileTabBinding(index, \.showsClock))
+                    Toggle("Show system controls in main tab bar", isOn: profileSystemControlBinding(index, \.isEnabled))
+                    if controlsEnabled {
+                        HStack(spacing: 16) {
+                            ForEach(SystemControlItem.allCases) { item in
+                                Toggle(item.title, isOn: Binding(get: {
+                                    configuration.tabAppearance(for: configuration.profiles[index]).systemControls?.items.contains(item) ?? true
+                                }, set: { selected in
+                                    var appearance = configuration.tabAppearance(for: configuration.profiles[index])
+                                    var controls = appearance.systemControls ?? SystemControlSettings()
+                                    controls.items.removeAll { $0 == item }
+                                    if selected { controls.items.append(item) }
+                                    appearance.systemControls = controls
+                                    configuration.profiles[index].tabAppearance = appearance
+                                    persist()
+                                }))
+                            }
+                        }
+                    }
                 }
-                Picker("Tab labels", selection: profileTabBinding(index, \.showsNames)) {
-                    Text("Icons and full names").tag(true)
-                    Text("Icons only").tag(false)
+            }
+
+            Panel(maxHeight: false) {
+                VStack(alignment: .leading, spacing: 12) {
+                    Text("macOS menu bar").font(.headline)
+                    Picker("Desktop behavior", selection: Binding(
+                        get: { configuration.profiles[index].nativeMenuBarPreference ?? .system },
+                        set: { preference in
+                            configuration.profiles[index].nativeMenuBarPreference = preference == .system ? nil : preference
+                            persist()
+                        }
+                    )) {
+                        ForEach(NativeMenuBarPreference.allCases) { Text($0.title).tag($0) }
+                    }
+                    Text("The display-matched profile controls the desktop menu bar across all displays. Top tabs can use the space while it is hidden.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if isMatched, let autoHides = appContainer.desktopMenuBarAutoHides {
+                        Text("Current behavior · \(autoHides ? "Auto-hide" : "Always show")")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let error = appContainer.nativeMenuBarError {
+                        Text(error).font(.caption).foregroundStyle(.orange)
+                    }
                 }
-                Picker("Overlapping zone tabs", selection: profileTabBinding(index, \.overlappingTabs)) {
-                    ForEach(OverlappingZoneTabs.allCases) { Text($0.title).tag($0) }
-                }
-                Text("For zones with identical frames on the same display. All windows combines their most-recent-first history.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Toggle("Show clock in main stack tab bar", isOn: profileTabBinding(index, \.showsClock))
-                Text("Requires Tabs presentation. The clock stays with the main zone’s shared tab bar.")
-                    .font(.caption).foregroundStyle(.secondary)
-                Divider()
-                Toggle("System controls in main stack", isOn: profileSystemControlBinding(index, \.isEnabled))
-                Text("Uses the clock area of the main zone’s tab strip. Each profile has its own controls; narrow strips collect them in a menu.")
-                    .font(.caption).foregroundStyle(.secondary)
-                ForEach(SystemControlItem.allCases) { item in
-                    Toggle(item.title, isOn: Binding(get: {
-                        configuration.tabAppearance(for: configuration.profiles[index]).systemControls?.items.contains(item) ?? true
-                    }, set: { selected in
-                        var appearance = configuration.tabAppearance(for: configuration.profiles[index])
-                        var controls = appearance.systemControls ?? SystemControlSettings()
-                        controls.items.removeAll { $0 == item }
-                        if selected { controls.items.append(item) }
-                        appearance.systemControls = controls
-                        configuration.profiles[index].tabAppearance = appearance
-                        persist()
-                    }))
-                    .disabled(!(configuration.tabAppearance(for: configuration.profiles[index]).systemControls?.isEnabled ?? false))
-                }
-                Text("Right-click blank tab-strip space or a zone icon for the Zonal menu and native menu bar access. Use Control–F2 (or Fn–Control–F2) directly. Configure auto-hide in macOS System Settings; switching profiles does not change it.")
-                    .font(.caption).foregroundStyle(.secondary)
             }
         }
+    }
+
+    private func profileZoneBinding<Value>(_ index: Int, _ keyPath: WritableKeyPath<ProfileZoneAppearance, Value>) -> Binding<Value> {
+        Binding(get: { configuration.profiles[index].zoneAppearance[keyPath: keyPath] },
+                set: { configuration.profiles[index].zoneAppearance[keyPath: keyPath] = $0; persist() })
     }
 
     func profileSystemControlBinding(_ index: Int, _ keyPath: WritableKeyPath<SystemControlSettings, Bool>) -> Binding<Bool> {

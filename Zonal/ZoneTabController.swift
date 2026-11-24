@@ -9,15 +9,25 @@ struct ZoneTabGroupPolicy {
                           $0.frame == $1.frame && ($0.displayRoleID ?? .workspace) == ($1.displayRoleID ?? .workspace)
                       }) -> Zone? {
         let candidates = profile.zones.filter {
-            $0.windowPresentation == .tabs && sameArea(zone, $0)
+            profile.appearance(for: $0).presentation.isTabbed && sameArea(zone, $0)
         }
         return candidates.first { $0.id == profile.mainZoneID } ?? candidates.first
-            ?? (zone.windowPresentation == .tabs ? zone : nil)
+            ?? (profile.appearance(for: zone).presentation.isTabbed ? zone : nil)
     }
 }
 
 // Quartz coordinates: top is minY. Every fitted member shares the same content frame.
 struct ZoneTabLayout: Equatable {
+    static let menuBarRowHeight: CGFloat = 24
+
+    struct MenuBarSpace: Equatable {
+        var displayFrame: CGRect
+        var isNotched: Bool
+        var band: CGRect
+        var tabs: CGRect
+        var controls: CGRect?
+    }
+
     var stripFrame: CGRect
     var windowFrame: CGRect
     var style: ZoneTabStyle
@@ -25,9 +35,11 @@ struct ZoneTabLayout: Equatable {
 
     var borderWidth: CGFloat
     var tabPadding: CGFloat
+    var menuBarSpace: MenuBarSpace?
 
     init(zoneFrame: CGRect, edge: ZoneTabEdge, style: ZoneTabStyle = .frame,
-         borderWidth: CGFloat = ZoneTabMetrics.defaultBorderWidth) {
+         borderWidth: CGFloat = ZoneTabMetrics.defaultBorderWidth,
+         topOf display: DisplaySnapshot.Display? = nil) {
         self.style = style
         self.zoneFrame = zoneFrame
         self.borderWidth = ZoneTabMetrics.clampedBorderWidth(borderWidth)
@@ -43,6 +55,48 @@ struct ZoneTabLayout: Equatable {
             stripFrame = geometry.stripFrame
             tabPadding = geometry.tabPadding
         }
+        guard edge == .top, let display, display.menuBarAutoHides == true,
+              let menuBarHeight = display.menuBarHeight else { return }
+        let notchDepth = display.notchDepth ?? 0
+        let notched = notchDepth > 0
+        let height = notched ? notchDepth : max(menuBarHeight, 32)
+        // Carry the layout's top spacing into reclaimed space on flat displays.
+        let topSpacing = notched ? 0 : max(0, zoneFrame.minY - display.placementFrame.minY)
+        let band = CGRect(x: zoneFrame.minX, y: display.frame.minY + topSpacing, width: zoneFrame.width, height: height)
+        let available = (notched ? display.notchAreas ?? [] : [band]).compactMap { area -> CGRect? in
+            let frame = band.intersection(area)
+            return frame.width >= 96 && frame.height >= 28 ? frame : nil
+        }.sorted { $0.minX < $1.minX }
+        guard let tabArea = available.first else { return }
+        let controlArea = available.dropFirst().first {
+            min(tabArea.maxY, $0.maxY) - max(tabArea.minY, $0.minY) >= 28
+        }
+        // Both AppKit hosts use the same vertical lane, even if the safe areas are offset.
+        let laneTop = max(tabArea.minY, controlArea?.minY ?? tabArea.minY)
+        let laneBottom = min(tabArea.maxY, controlArea?.maxY ?? tabArea.maxY)
+        let stripHeight = notched ? laneBottom - laneTop : min(laneBottom - laneTop, 32)
+        let stripY = laneBottom - stripHeight
+        func strip(in area: CGRect) -> CGRect {
+            CGRect(x: area.minX, y: stripY, width: area.width, height: stripHeight)
+        }
+        let backingTop = notched ? min(tabArea.minY, controlArea?.minY ?? tabArea.minY) : stripY
+        let backingBottom = max(tabArea.maxY, controlArea?.maxY ?? tabArea.maxY)
+        let windowTop: CGFloat
+        if notched && style == .frame {
+            // The notch band already reserves height above the window for the tabs and frame.
+            let minimumFrameBottom = backingTop + Self.menuBarRowHeight + self.borderWidth
+            windowTop = max(zoneFrame.minY, backingBottom, minimumFrameBottom)
+        } else {
+            let gap: CGFloat = style == .shelf ? 4 : 0
+            let zoneTop = zoneFrame.minY + (style == .frame ? self.borderWidth : 0)
+            windowTop = max(zoneTop, backingBottom + gap)
+        }
+        guard windowTop <= windowFrame.minY else { return }
+        windowFrame = CGRect(x: windowFrame.minX, y: windowTop, width: windowFrame.width,
+                             height: windowFrame.maxY - windowTop)
+        menuBarSpace = MenuBarSpace(displayFrame: display.frame, isNotched: notched,
+            band: CGRect(x: band.minX, y: backingTop, width: band.width, height: backingBottom - backingTop),
+            tabs: strip(in: tabArea), controls: controlArea.map { strip(in: $0) })
     }
 
     func panelFrame(edge: ZoneTabEdge) -> CGRect {
@@ -55,6 +109,12 @@ struct ZoneTabLayout: Equatable {
 }
 
 struct ZoneTabSnapshot: Equatable {
+    enum Part: Hashable {
+        case standard, backing, menuBarTabs, menuBarControls
+
+        var isInMenuBar: Bool { self == .menuBarTabs || self == .menuBarControls }
+    }
+
     var zoneID: ZoneID
     var edge: ZoneTabEdge
     var layout: ZoneTabLayout
@@ -69,12 +129,67 @@ struct ZoneTabSnapshot: Equatable {
     var systemControls: SystemControlSettings? = nil
     var moveDestinations: [Zone] = []
     var sizeActions: [UUID: ZoneTabAction] = [:]
+    var part: Part = .standard
 
     var orderingItems: [SwitcherItem] { stackItems.isEmpty ? items : stackItems }
+    var controlItems: [SystemControlItem] {
+        guard let systemControls, systemControls.isEnabled, !systemControls.items.isEmpty else { return [] }
+        return systemControls.visibleItems(hasBattery: SystemControlMonitor.hasInternalBattery)
+    }
+
+    var backingSurface: CGRect? {
+        if part.isInMenuBar { return nil }
+        let framesWindow = hasFittedWindows && layout.style == .frame
+        if let space = layout.menuBarSpace {
+            // The notch divides the controls, but the material is one zone-wide surface.
+            return framesWindow ? space.band.union(layout.zoneFrame) : space.band
+        }
+        if framesWindow {
+            return ZoneTabFrameGeometry(zoneFrame: layout.zoneFrame, edge: edge,
+                                        borderWidth: layout.borderWidth).surfaceFrame
+        }
+        return layout.stripFrame
+    }
 
     func panelFrame() -> CGRect {
-        hasFittedWindows ? layout.panelFrame(edge: edge)
-            : layout.stripFrame.insetBy(dx: -ZoneTabShelfGeometry.effectOutset, dy: -ZoneTabShelfGeometry.effectOutset)
+        (backingSurface ?? layout.stripFrame).insetBy(dx: -ZoneTabShelfGeometry.effectOutset,
+                                                      dy: -ZoneTabShelfGeometry.effectOutset)
+    }
+
+    func presentationParts() -> [Self] {
+        guard let space = layout.menuBarSpace else { return [self] }
+        var tabs = self
+        if !space.isNotched {
+            tabs.layout.stripFrame = space.tabs
+            tabs.layout.tabPadding = (space.tabs.height - ZoneTabLayout.menuBarRowHeight) / 2
+            return [tabs]
+        }
+        let bandBottom = hasFittedWindows && layout.style == .frame ? layout.windowFrame.minY : space.band.maxY
+        func alignedStrip(in area: CGRect) -> CGRect {
+            let halfRow = ZoneTabLayout.menuBarRowHeight / 2
+            // Center on the visible band above the native window, clamped to the notch's safe area.
+            let center = min(area.maxY - halfRow, max(area.minY + halfRow, (space.band.minY + bandBottom) / 2))
+            let halfHeight = min(16, floor(min(center - area.minY, area.maxY - center)))
+            return CGRect(x: area.minX, y: center - halfHeight, width: area.width, height: 2 * halfHeight)
+        }
+        let controls = showsClock || !controlItems.isEmpty
+        let tabArea = if !controls, let other = space.controls, other.width > space.tabs.width { other } else { space.tabs }
+        tabs.part = .menuBarTabs
+        tabs.layout.stripFrame = alignedStrip(in: tabArea)
+        tabs.layout.tabPadding = (tabs.layout.stripFrame.height - ZoneTabLayout.menuBarRowHeight) / 2
+        var backing = self
+        backing.part = .backing
+        var result = [backing]
+        if let frame = space.controls, controls {
+            var controls = tabs
+            controls.part = .menuBarControls
+            controls.layout.stripFrame = alignedStrip(in: frame)
+            tabs.showsClock = false
+            tabs.systemControls = nil
+            result.append(controls)
+        }
+        result.append(tabs)
+        return result
     }
 
 }
@@ -83,10 +198,46 @@ struct ZoneTabVisibleWindow {
     var key: OutlineWindowKey
     var frame: CGRect
     var level: Int = 0
+    var ownerName: String? = nil
+}
+
+struct ZoneTabMenuBarOrdering {
+    func raisedLevel(on displayFrame: CGRect, visible: [ZoneTabVisibleWindow]) -> Int? {
+        let mainMenu = Int(CGWindowLevelForKey(.mainMenuWindow))
+        let status = Int(CGWindowLevelForKey(.statusWindow))
+        var stripLevel: Int?
+        for window in visible {
+            let frame = window.frame
+            guard frame.width >= displayFrame.width * 0.9,
+                  frame.intersection(displayFrame).width >= displayFrame.width * 0.9,
+                  frame.height > 0, frame.height < 100,
+                  frame.minY <= displayFrame.minY + 2, frame.maxY > displayFrame.minY else { continue }
+            if window.level == mainMenu { return nil }
+            if window.ownerName == "MenuBarAgent", window.level == status {
+                stripLevel = status + 1
+            }
+        }
+        return stripLevel
+    }
 }
 
 // Keep backings beneath native windows and their shadows.
 struct ZoneTabVisibilityPolicy {
+    enum PanelOrder: Equatable {
+        case raised(Int)
+        case below(OutlineWindowKey)
+    }
+
+    func panelOrder(for snapshot: ZoneTabSnapshot, visible: [ZoneTabVisibleWindow],
+                    target: OutlineWindowKey, dragged: ZoneTabVisibleWindow?,
+                    ignoredWindowIDs: Set<UInt32>, menuBarLevel: Int?) -> PanelOrder {
+        if let menuBarLevel, dragged?.frame.intersects(snapshot.panelFrame()) != true {
+            return .raised(menuBarLevel)
+        }
+        return .below(backingTarget(for: snapshot, visible: visible, target: target,
+                                    dragged: dragged?.key, ignoredWindowIDs: ignoredWindowIDs))
+    }
+
     func members(for snapshot: ZoneTabSnapshot, visible: [ZoneTabVisibleWindow]) -> [ZoneTabVisibleWindow] {
         let keys = Set(snapshot.orderingItems.compactMap { item -> OutlineWindowKey? in
             guard let pid = item.identity.processIdentifier, let id = item.identity.cgWindowID else { return nil }
@@ -205,6 +356,10 @@ final class ZoneTabController: NSObject {
         var cornerRadius: CGFloat
         var lastConfirmedAt: TimeInterval
     }
+    private struct PresentationKey: Hashable {
+        var zone: ZoneID
+        var part: ZoneTabSnapshot.Part
+    }
     private let snapshots: () -> [ZoneTabSnapshot]
     private let focus: (UUID) -> Void
     private let performAction: (UUID, ZoneTabAction) -> Void
@@ -220,12 +375,14 @@ final class ZoneTabController: NSObject {
     private var cornerRadii: [OutlineWindowKey: CGFloat] = [:]
     // Read target levels without subscribing to another global notification stream.
     private let windowServer = OutlineWindowServer()
-    private var presentations: [ZoneID: Presentation] = [:]
+    private var presentations: [PresentationKey: Presentation] = [:]
     private(set) var refreshCount: UInt64 = 0
     private(set) var contentUpdateCount: UInt64 = 0
     private(set) var layoutCount: UInt64 = 0
     private var radiusReadAt: [OutlineWindowKey: TimeInterval] = [:]
     private var timer: Timer?
+    private var menuBarTimer: Timer?
+    private var menuBarSampleAt: TimeInterval = 0
     private var displayLink: CADisplayLink?
     private var draggedWindowID: LiveWindowID?
 
@@ -256,27 +413,22 @@ final class ZoneTabController: NSObject {
     }
 
     func openContextMenu(assignmentID: UUID) -> Bool {
-        func buttons(_ view: NSView) -> [ZoneTabNativeButton] {
-            if let button = view as? ZoneTabNativeButton { return [button] }
-            return view.subviews.flatMap(buttons)
-        }
-        refresh()
-        let matches = presentations.values.flatMap { buttons($0.host) }.filter { $0.assignmentID == assignmentID }
-        guard matches.count == 1, let button = matches.first, let window = button.window else { return false }
-        button.showContextMenu(at: window.convertPoint(toScreen: button.convert(
-            CGPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)))
-        return true
+        openTabMenu { $0.assignmentID == assignmentID }
     }
 
     func openFocusedContextMenu() -> Bool {
+        openTabMenu { $0.isActiveTab }
+    }
+
+    private func openTabMenu(matching filter: (ZoneTabNativeButton) -> Bool) -> Bool {
         func buttons(_ view: NSView) -> [ZoneTabNativeButton] {
             if let button = view as? ZoneTabNativeButton { return [button] }
             return view.subviews.flatMap(buttons)
         }
         refresh()
-        let focused = presentations.values.flatMap { buttons($0.host) }.filter(\.isActiveTab)
-        guard focused.count == 1, let button = focused.first, let window = button.window else { return false }
-        button.showContextMenu(at: window.convertPoint(toScreen: button.convert(CGPoint(x: button.bounds.midX, y: button.bounds.midY), to: nil)))
+        let matches = presentations.values.filter { $0.panel.isVisible }.flatMap { buttons($0.host) }.filter(filter)
+        guard matches.count == 1, let button = matches.first, let anchor = button.contextMenuAnchor() else { return false }
+        button.showContextMenu(at: anchor)
         return true
     }
 
@@ -364,6 +516,7 @@ final class ZoneTabController: NSObject {
         displayLink?.isPaused = true
         for presentation in presentations.values { presentation.panel.orderOut(nil) }
         presentations.removeAll()
+        updateMenuBarTimer()
         recordVisibility(reason: reason)
     }
 
@@ -394,6 +547,7 @@ final class ZoneTabController: NSObject {
             interaction.cancel()
             // Keep the host and its geometry, but never show tabs over the lock screen.
             for presentation in presentations.values { presentation.panel.orderOut(nil) }
+            updateMenuBarTimer()
             recordVisibility(reason: "session-suspended")
             return
         }
@@ -404,34 +558,35 @@ final class ZoneTabController: NSObject {
             if timer != nil { configureDisplayLink() }
         }
         displaySnapshot = topology
-        let models = snapshots()
+        let models = snapshots().flatMap { $0.presentationParts() }
         guard !models.isEmpty else { hide(reason: "no-models"); return }
+        let now = uptime()
+        menuBarSampleAt = now
         let sample = visibleWindowQuery()
         let visible = sample ?? []
-        let now = uptime()
-        let dragged = visible.first {
-            LiveWindowID.quartz(processIdentifier: $0.key.pid, windowNumber: $0.key.number) == draggedWindowID
-        }
+        let dragged = draggedWindow(in: visible)
+        let menuBarLevels = menuBarLevels(for: models, visible: visible)
         let visibleKeys = Set(visible.map(\.key) + models.flatMap { $0.orderingItems.compactMap { item in
             guard let pid = item.identity.processIdentifier, let number = item.identity.cgWindowID else { return nil }
             return OutlineWindowKey(pid: pid, number: number)
         } })
         cornerRadii = cornerRadii.filter { visibleKeys.contains($0.key) }
         radiusReadAt = radiusReadAt.filter { visibleKeys.contains($0.key) }
-        let ignored = Set(NSApp.windows.filter { $0 is ZoneTabPanel || $0 is ActiveWindowOutlinePanel }
-            .compactMap { UInt32(exactly: $0.windowNumber) })
-        var retained = Set<ZoneID>()
+        let ignored = ignoredPanelIDs
+        var retained = Set<PresentationKey>()
+        var reorderedBackings = Set<ZoneID>()
         for model in models {
             guard model.layout.stripFrame.width >= 8, model.layout.stripFrame.height >= 8 else { continue }
-            let previous = presentations[model.zoneID]
+            let key = PresentationKey(zone: model.zoneID, part: model.part)
+            let previous = presentations[key]
             guard let target = ZoneTabVisibilityPolicy().target(for: model, visible: visible, draggedWindowID: draggedWindowID) else {
                 if let previous, ZoneTabContinuityPolicy().canRetain(previous: previous.snapshot, current: model,
                     target: previous.target, visible: visible.filter { !ignored.contains($0.key.number) }, lastConfirmedAt: previous.lastConfirmedAt, now: now) {
-                    retained.insert(model.zoneID)
+                    retained.insert(key)
                 }
                 continue
             }
-            retained.insert(model.zoneID)
+            retained.insert(key)
             let seam = ZoneTabVisibilityPolicy().foremostFittedWindow(for: model, visible: visible, excluding: dragged?.key)
                 ?? visible.first { $0.key == target }
             let seamKey = seam?.key ?? target
@@ -439,6 +594,7 @@ final class ZoneTabController: NSObject {
             let footprint = model.panelFrame()
             let frame = WindowOutlineCoordinatePolicy().appKitFrame(for: footprint, mainScreenFrame: mainScreen.frame)
             let panel = previous?.panel ?? Self.makePanel()
+            panel.ignoresMouseEvents = model.part == .backing
             let view = ZoneTabStripView(snapshot: model, focus: focus, cornerRadius: radius, performAction: performAction, configureMenu: configureMenu,
                 beginPress: { [weak self] id, event, action in self?.beginPress(id, event: event, sizeAction: action) })
             let host = previous?.host ?? ZoneTabHostingView(rootView: view)
@@ -460,25 +616,118 @@ final class ZoneTabController: NSObject {
                 host.layoutSubtreeIfNeeded()
                 layoutCount &+= 1
             }
-            let anchor = ZoneTabVisibilityPolicy().backingTarget(for: model, visible: visible,
-                target: target, dragged: dragged?.key, ignoredWindowIDs: ignored)
-            // Same-level ordering lets native windows and shadows cover the entire backing.
-            if !panel.isVisible || !ZoneTabVisibilityPolicy().backingIsCorrect(for: model,
-                panelID: UInt32(panel.windowNumber), anchor: anchor, visible: visible,
-                ignoredWindowIDs: ignored) {
-                if !windowServer.order(panel: panel, relativeTo: anchor.number, ordering: .below) {
-                    panel.level = windowServer.level(for: anchor.number) ?? .normal
-                    panel.order(.below, relativeTo: Int(anchor.number))
-                }
+            let didOrder = orderPanel(panel, for: model, target: target, dragged: dragged, visible: visible,
+                ignored: ignored, menuBarLevels: menuBarLevels, backingReordered: reorderedBackings.contains(model.zoneID))
+            if didOrder, model.part == .backing {
+                reorderedBackings.insert(model.zoneID)
             }
             CATransaction.commit()
-            presentations[model.zoneID] = Presentation(panel: panel, host: host, snapshot: model, target: target, cornerRadius: radius, lastConfirmedAt: now)
+            presentations[key] = Presentation(panel: panel, host: host, snapshot: model, target: target, cornerRadius: radius, lastConfirmedAt: now)
         }
         for id in Array(presentations.keys) where !retained.contains(id) {
             presentations.removeValue(forKey: id)?.panel.orderOut(nil)
         }
+        updateMenuBarTimer()
         recordVisibility(reason: presentations.values.contains { $0.panel.isVisible } ? "presented" : "no-visible-target",
                          models: models.count, sampledWindows: sample?.count ?? -1)
+    }
+
+    private static func appearsAbove(_ backing: NSPanel?, panel: NSPanel, in visible: [ZoneTabVisibleWindow]) -> Bool {
+        guard let backing, let backingIndex = visible.firstIndex(where: { Int($0.key.number) == backing.windowNumber }),
+              let stripIndex = visible.firstIndex(where: { Int($0.key.number) == panel.windowNumber }) else { return false }
+        return backingIndex < stripIndex
+    }
+
+    private var ignoredPanelIDs: Set<UInt32> {
+        Set(NSApp.windows.filter { $0 is ZoneTabPanel || $0 is ActiveWindowOutlinePanel }
+            .compactMap { UInt32(exactly: $0.windowNumber) })
+    }
+
+    private func draggedWindow(in visible: [ZoneTabVisibleWindow]) -> ZoneTabVisibleWindow? {
+        guard let draggedWindowID else { return nil }
+        return visible.first { .quartz(processIdentifier: $0.key.pid, windowNumber: $0.key.number) == draggedWindowID }
+    }
+
+    private func menuBarLevels(for snapshots: [ZoneTabSnapshot], visible: [ZoneTabVisibleWindow]) -> [CGRect: Int] {
+        let displays = Set(snapshots.compactMap { snapshot -> CGRect? in
+            guard snapshot.part.isInMenuBar, let space = snapshot.layout.menuBarSpace, space.isNotched else { return nil }
+            return space.displayFrame
+        })
+        return Dictionary(uniqueKeysWithValues: displays.compactMap { display in
+            ZoneTabMenuBarOrdering().raisedLevel(on: display, visible: visible).map { (display, $0) }
+        })
+    }
+
+    @discardableResult
+    private func orderPanel(_ panel: NSPanel, for snapshot: ZoneTabSnapshot, target: OutlineWindowKey,
+                            dragged: ZoneTabVisibleWindow?, visible: [ZoneTabVisibleWindow], ignored: Set<UInt32>,
+                            menuBarLevels: [CGRect: Int], backingReordered: Bool = false) -> Bool {
+        let level = snapshot.part.isInMenuBar
+            ? snapshot.layout.menuBarSpace.flatMap { menuBarLevels[$0.displayFrame] } : nil
+        let policy = ZoneTabVisibilityPolicy()
+        switch policy.panelOrder(for: snapshot, visible: visible, target: target, dragged: dragged,
+                                 ignoredWindowIDs: ignored, menuBarLevel: level) {
+        case .raised(let level):
+            guard panel.level.rawValue != level || !panel.isVisible else { return false }
+            panel.level = NSWindow.Level(rawValue: level)
+            panel.orderFrontRegardless()
+        case .below(let anchor):
+            let backing = presentations[PresentationKey(zone: snapshot.zoneID, part: .backing)]?.panel
+            let needsToClearBacking = snapshot.part.isInMenuBar
+                && (backingReordered || Self.appearsAbove(backing, panel: panel, in: visible))
+            guard needsToClearBacking || !panel.isVisible || !policy.backingIsCorrect(for: snapshot,
+                panelID: UInt32(panel.windowNumber), anchor: anchor, visible: visible, ignoredWindowIDs: ignored)
+            else { return false }
+            // Same-level ordering lets native windows and shadows cover the entire backing.
+            if !windowServer.order(panel: panel, relativeTo: anchor.number, ordering: .below) {
+                panel.level = windowServer.level(for: anchor.number) ?? .normal
+                panel.order(.below, relativeTo: Int(anchor.number))
+            }
+        }
+        return true
+    }
+
+    private func updateMenuBarTimer() {
+        let needed = !isSuspended() && presentations.values.contains {
+            $0.snapshot.part.isInMenuBar && $0.snapshot.layout.menuBarSpace?.isNotched == true
+        }
+        if needed && timer != nil && menuBarTimer == nil {
+            let timer = Timer(timeInterval: 0.04, repeats: true) { [weak self] timer in
+                guard let self else { timer.invalidate(); return }
+                MainActor.assumeIsolated { self.refreshMenuBarLevels() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            menuBarTimer = timer
+        } else if !needed {
+            menuBarTimer?.invalidate()
+            menuBarTimer = nil
+        }
+    }
+
+    private func refreshMenuBarLevels() {
+        guard !isSuspended(), let main = NSScreen.screens.first else { return }
+        let mouse = NSEvent.mouseLocation
+        let point = CGPoint(x: mouse.x, y: main.frame.maxY - mouse.y)
+        let strips = presentations.values.filter {
+            $0.panel.isVisible && $0.snapshot.part.isInMenuBar && $0.snapshot.layout.menuBarSpace?.isNotched == true
+        }
+        let nearTop = strips.contains {
+            guard let display = $0.snapshot.layout.menuBarSpace?.displayFrame else { return false }
+            return display.contains(point) && point.y - display.minY < 48
+        }
+        let now = uptime()
+        guard !strips.isEmpty, now - menuBarSampleAt >= (nearTop ? 0.035 : 0.35) else { return }
+        menuBarSampleAt = now
+        guard let visible = visibleWindowQuery() else { return }
+        let dragged = draggedWindow(in: visible)
+        let ignored = ignoredPanelIDs
+        let levels = menuBarLevels(for: strips.map(\.snapshot), visible: visible)
+        let policy = ZoneTabVisibilityPolicy()
+        for strip in strips {
+            let target = policy.target(for: strip.snapshot, visible: visible, draggedWindowID: draggedWindowID) ?? strip.target
+            orderPanel(strip.panel, for: strip.snapshot, target: target, dragged: dragged, visible: visible,
+                       ignored: ignored, menuBarLevels: levels)
+        }
     }
 
     func cornerRadius(for key: OutlineWindowKey, fallback: CGFloat = 16) -> CGFloat {
@@ -500,7 +749,9 @@ final class ZoneTabController: NSObject {
                   let pid = row[kCGWindowOwnerPID as String] as? Int32,
                   let bounds = row[kCGWindowBounds as String] as? [String: Any],
                   let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return nil }
-            return ZoneTabVisibleWindow(key: OutlineWindowKey(pid: pid, number: id), frame: frame, level: row[kCGWindowLayer as String] as? Int ?? 0)
+            return ZoneTabVisibleWindow(key: OutlineWindowKey(pid: pid, number: id), frame: frame,
+                                        level: row[kCGWindowLayer as String] as? Int ?? 0,
+                                        ownerName: row[kCGWindowOwnerName as String] as? String)
         }
     }
 
@@ -578,6 +829,7 @@ final class ZoneTabPanel: NSPanel {
     func backgroundMenu(at point: NSPoint) -> NSMenu? {
         guard let host = contentView as? NSHostingView<ZoneTabStripView> else { return nil }
         let snapshot = host.rootView.snapshot
+        guard snapshot.part != .backing else { return nil }
         let footprint = snapshot.panelFrame()
         let strip = snapshot.layout.stripFrame.offsetBy(dx: -footprint.minX, dy: -footprint.minY)
         let localPoint = host.convert(point, from: nil)
@@ -602,16 +854,21 @@ enum ZoneTabMenuPresentation {
 }
 
 private struct ZoneTabInputSurface: NSViewRepresentable {
+    var blendsWithSharedBacking: Bool
+
     func makeNSView(context: Context) -> ZoneTabInputView {
         let view = ZoneTabInputView()
         view.wantsLayer = true
-        // Material-only SwiftUI whitespace does not provide a reliable Window Server hit region.
-        view.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.08).cgColor
         view.layer?.cornerRadius = 10
         view.layer?.masksToBounds = true
         return view
     }
-    func updateNSView(_ view: ZoneTabInputView, context: Context) {}
+
+    func updateNSView(_ view: ZoneTabInputView, context: Context) {
+        // Keep a native hit region without visibly splitting the notch backing again.
+        let opacity = blendsWithSharedBacking ? 0.02 : 0.08
+        view.layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(opacity).cgColor
+    }
 }
 
 final class ZoneTabInputView: NSView {
@@ -635,75 +892,95 @@ struct ZoneTabStripView: View {
     var performAction: (UUID, ZoneTabAction) -> Void = { _, _ in }
     var configureMenu: (UUID, NSMenu) -> Void = { _, _ in }
     var beginPress: ((UUID, NSEvent, ZoneTabAction?) -> Void)?
+    @State private var notchScrollEdges = ZoneTabScrollEdges()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private var usesNotchLayout: Bool {
+        snapshot.part.isInMenuBar && snapshot.layout.menuBarSpace?.isNotched == true
+    }
+
     var body: some View {
         let panel = snapshot.panelFrame()
         let strip = snapshot.layout.stripFrame.offsetBy(dx: -panel.minX, dy: -panel.minY)
         ZStack(alignment: .topLeading) {
-            if snapshot.layout.style == .shelf || !snapshot.hasFittedWindows {
-                ZoneTabSurface(surfaceFrame: strip, cornerRadius: 10, borderOpacity: 0.7)
-            } else {
-                let geometry = ZoneTabFrameGeometry(zoneFrame: snapshot.layout.zoneFrame, edge: snapshot.edge,
-                                                    borderWidth: snapshot.layout.borderWidth)
-                ZoneTabSurface(surfaceFrame: geometry.localSurfaceFrame,
-                    cornerRadius: cornerRadius + snapshot.layout.borderWidth, borderOpacity: 0.65)
+            if let surface = snapshot.backingSurface {
+                let framesWindow = snapshot.layout.style == .frame && snapshot.hasFittedWindows
+                ZoneTabSurface(surfaceFrame: surface.offsetBy(dx: -panel.minX, dy: -panel.minY),
+                    cornerRadius: framesWindow ? cornerRadius + snapshot.layout.borderWidth : 10,
+                    borderOpacity: framesWindow ? 0.65 : 0.7)
             }
-            ZoneTabInputSurface()
-                .frame(width: strip.width, height: strip.height)
-                .offset(x: strip.minX, y: strip.minY)
-            tabContent
-                .clipped()
-                .offset(x: strip.minX, y: strip.minY)
+            if snapshot.part != .backing {
+                ZoneTabInputSurface(blendsWithSharedBacking: usesNotchLayout)
+                    .frame(width: strip.width, height: strip.height)
+                    .offset(x: strip.minX, y: strip.minY)
+                tabContent
+                    .clipped()
+                    .offset(x: strip.minX, y: strip.minY)
+            }
         }
         .frame(width: panel.width, height: panel.height, alignment: .topLeading)
     }
 
-    private var tabContent: some View {
+    @ViewBuilder private var tabContent: some View {
+        if snapshot.showsClock {
+            TimelineView(.everyMinute) { context in tabContent(at: context.date) }
+        } else {
+            tabContent(at: nil)
+        }
+    }
+
+    private func tabContent(at date: Date?) -> some View {
         GeometryReader { geometry in
-            let enabled = snapshot.systemControls?.isEnabled == true
-            let compactClock = enabled && !snapshot.edge.isVertical && geometry.size.width < 650
-            let clockWidth: CGFloat = snapshot.showsClock
-                ? (ZoneTabClockLabel.text(for: Date(), compact: compactClock) as NSString)
-                    .size(withAttributes: [.font: SystemControlImages.font]).width + 6
-                : 0
-            let showClock = snapshot.showsClock && (!enabled || snapshot.edge.isVertical || geometry.size.width >= clockWidth + 110)
-            let controlsWidth = max(28, min(200, geometry.size.width - (showClock ? clockWidth : 0) - 84))
+            let controls = snapshot.controlItems
+            let controlsOnly = snapshot.part == .menuBarControls
+            let width = geometry.size.width
+            let fullClockWidth = date.map { clockWidth(for: $0, compact: false) } ?? 0
+            let clockReserve: CGFloat = controls.isEmpty ? 6 : (controlsOnly ? 12 : 84) + SystemControlLayout.overflowWidth
+            let compactClock = !snapshot.edge.isVertical && width < fullClockWidth + clockReserve
+            let labelWidth = compactClock ? date.map { clockWidth(for: $0, compact: true) } ?? 0 : fullClockWidth
+            let showClock = snapshot.edge.isVertical || width >= labelWidth + clockReserve
+            let reserve: CGFloat = controlsOnly ? (date != nil && showClock ? 12 : 6) : 84
+            let controlsWidth = max(SystemControlLayout.overflowWidth, min(200, width - (showClock ? labelWidth : 0) - reserve))
             Group {
                 if snapshot.edge.isVertical {
                     VStack(spacing: 4) {
-                        if showClock { clock(compact: false).frame(maxWidth: .infinity, alignment: .trailing) }
-                        if enabled, let settings = snapshot.systemControls {
-                            SystemControlStrip(settings: settings, availableWidth: 28, vertical: true)
+                        if let date { clock(at: date, compact: false).frame(maxWidth: .infinity, alignment: .trailing) }
+                        if !controls.isEmpty {
+                            SystemControlStrip(items: controls, availableWidth: 28, vertical: true)
                         }
                         tabsArea
                     }
                 } else {
                     HStack(spacing: 6) {
-                        tabsArea
-                        if enabled, let settings = snapshot.systemControls {
-                            SystemControlStrip(settings: settings, availableWidth: controlsWidth, vertical: false)
+                        if controlsOnly { Spacer(minLength: 0) } else { tabsArea }
+                        if !controls.isEmpty {
+                            SystemControlStrip(items: controls, availableWidth: controlsWidth, vertical: false)
                                 .layoutPriority(1)
                         }
-                        if showClock { clock(compact: compactClock) }
+                        if let date, showClock { clock(at: date, compact: compactClock) }
                     }
+                    .frame(height: usesNotchLayout ? 24 : nil)
                 }
             }
             .frame(width: geometry.size.width, height: geometry.size.height)
         }
-        .padding(snapshot.layout.tabPadding)
+        .padding(.vertical, snapshot.layout.tabPadding)
+        .padding(.horizontal, usesNotchLayout ? 10 : snapshot.layout.tabPadding)
         .frame(width: snapshot.layout.stripFrame.width, height: snapshot.layout.stripFrame.height,
                alignment: snapshot.edge.isVertical ? .bottom : .trailing)
     }
 
-    private func clock(compact: Bool) -> some View {
-        TimelineView(.everyMinute) { context in
-            ZoneTabClockLabel(date: context.date, stacked: snapshot.edge.isVertical, compact: compact)
-                .fixedSize()
-                .padding(.horizontal, 3)
-                .frame(height: snapshot.edge.isVertical ? 36 : 24)
-                .help(context.date.formatted(date: .complete, time: .omitted))
-        }
-        .fixedSize()
-        .layoutPriority(1)
+    private func clockWidth(for date: Date, compact: Bool) -> CGFloat {
+        return (ZoneTabClockLabel.text(for: date, compact: compact) as NSString)
+            .size(withAttributes: [.font: SystemControlImages.font]).width + 6
+    }
+
+    private func clock(at date: Date, compact: Bool) -> some View {
+        ZoneTabClockLabel(date: date, stacked: snapshot.edge.isVertical, compact: compact)
+            .fixedSize()
+            .padding(.horizontal, 3)
+            .frame(height: snapshot.edge.isVertical ? 36 : 24)
+            .help(date.formatted(date: .complete, time: .omitted))
+            .layoutPriority(1)
     }
 
     private var tabsArea: some View {
@@ -714,7 +991,9 @@ struct ZoneTabStripView: View {
 
     private func tabsArea(available: CGFloat) -> some View {
         Group {
-            if snapshot.otherZoneItems.isEmpty {
+            if usesNotchLayout {
+                notchTabs
+            } else if snapshot.otherZoneItems.isEmpty {
                 ownSection
             } else if snapshot.edge.isVertical {
                 VStack(spacing: 4) {
@@ -736,6 +1015,48 @@ struct ZoneTabStripView: View {
         }
         .frame(width: snapshot.edge.isVertical ? nil : available,
                height: snapshot.edge.isVertical ? available : nil)
+    }
+
+    private var notchTabs: some View {
+        HStack(spacing: 4) {
+            if let item = snapshot.items.first { zoneIcon(item).frame(width: 24) }
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal) {
+                    HStack(spacing: 4) {
+                        tabs(snapshot.items, showZoneName: false)
+                        if !snapshot.items.isEmpty && !snapshot.otherZoneItems.isEmpty {
+                            Divider().frame(width: 1, height: 16)
+                        }
+                        tabs(snapshot.otherZoneItems, showZoneName: true)
+                    }
+                    .frame(height: 24)
+                }
+                .onScrollGeometryChange(for: ZoneTabScrollEdges.self) { geometry in
+                    ZoneTabScrollEdges(visible: geometry.visibleRect, contentWidth: geometry.contentSize.width)
+                } action: { _, edges in
+                    notchScrollEdges = edges
+                }
+                .onChange(of: snapshot.items.first?.assignmentID) { _, id in
+                    if let id { proxy.scrollTo(id, anchor: .leading) }
+                }
+                .mask {
+                    HStack(spacing: 0) {
+                        notchFade(.leading, visible: notchScrollEdges.leading)
+                        Color.black
+                        notchFade(.trailing, visible: notchScrollEdges.trailing)
+                    }
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: notchScrollEdges)
+                }
+            }
+        }
+    }
+
+    private func notchFade(_ edge: HorizontalEdge, visible: Bool) -> some View {
+        LinearGradient(colors: [.clear, .black],
+                       startPoint: edge == .leading ? .leading : .trailing,
+                       endPoint: edge == .leading ? .trailing : .leading)
+            .background(Color.black.opacity(visible ? 0 : 1))
+            .frame(width: 24)
     }
 
     private func otherExtent(available: CGFloat) -> CGFloat {
@@ -803,19 +1124,32 @@ struct ZoneTabStripView: View {
                 if showZoneName { zoneIcon(item) }
                 ZoneTabButton(item: item, showZoneName: showZoneName, showsNames: snapshot.showsNames, focus: focus,
                               destinations: snapshot.moveDestinations, sizeAction: snapshot.sizeActions[item.assignmentID],
-                              performAction: performAction, configureMenu: configureMenu, beginPress: beginPress)
+                              performAction: performAction, configureMenu: configureMenu, beginPress: beginPress,
+                              usesNotchLayout: usesNotchLayout)
             }
                 .id(item.assignmentID)
-                .frame(width: snapshot.edge.isVertical ? nil : (snapshot.showsNames ? 156 : (showZoneName ? 48 : 24)), height: 24)
+                .frame(width: snapshot.edge.isVertical ? nil : (snapshot.showsNames ? 156 : (showZoneName ? 48 : 24)),
+                       height: 24)
                 .frame(maxWidth: snapshot.edge.isVertical ? .infinity : nil)
                 .background(item.isActive ? Color.accentColor.opacity(0.16) : Color.clear,
                             in: RoundedRectangle(cornerRadius: 4))
                 // Keep the whole tab in the transparent panel's native input region.
-                .background(Color.white.opacity(0.22),
+                .background(Color.white.opacity(usesNotchLayout ? 0.08 : 0.22),
                             in: RoundedRectangle(cornerRadius: 4))
                 .contentShape(Rectangle())
                 .help("\(item.zoneName) · \(item.appName) — \(item.title ?? item.appName)")
         }
+    }
+
+}
+
+struct ZoneTabScrollEdges: Equatable {
+    var leading = false
+    var trailing = false
+
+    init(visible: CGRect = .zero, contentWidth: CGFloat = 0) {
+        leading = visible.minX > 0.5
+        trailing = visible.maxX < contentWidth - 0.5
     }
 }
 
@@ -870,6 +1204,12 @@ struct ZoneTabClockLabel: NSViewRepresentable {
 }
 
 private struct ZoneTabButton: NSViewRepresentable {
+    static var labelFont: NSFont { .systemFont(ofSize: 13, weight: .medium) }
+
+    static func windowTitle(for item: SwitcherItem) -> String {
+        item.title.flatMap { $0.isEmpty ? nil : $0 } ?? item.appName
+    }
+
     var item: SwitcherItem
     var showZoneName: Bool
     var showsNames: Bool
@@ -880,6 +1220,7 @@ private struct ZoneTabButton: NSViewRepresentable {
     var performAction: (UUID, ZoneTabAction) -> Void
     var configureMenu: (UUID, NSMenu) -> Void
     var beginPress: ((UUID, NSEvent, ZoneTabAction?) -> Void)?
+    var usesNotchLayout: Bool
 
     func makeNSView(context: Context) -> ZoneTabNativeButton {
         let button = ZoneTabNativeButton()
@@ -892,7 +1233,7 @@ private struct ZoneTabButton: NSViewRepresentable {
         button.setContentHuggingPriority(.defaultLow, for: .horizontal)
         button.alignment = .left
         button.lineBreakMode = .byTruncatingTail
-        button.font = .systemFont(ofSize: 13, weight: .medium)
+        button.font = Self.labelFont
         button.imagePosition = .imageLeft
         button.imageScaling = .scaleNone
         return button
@@ -903,6 +1244,7 @@ private struct ZoneTabButton: NSViewRepresentable {
     }
 
     func updateNSView(_ button: ZoneTabNativeButton, context: Context) {
+        (button.cell as? ZoneTabButtonCell)?.usesNotchLayout = usesNotchLayout
         button.isActiveTab = item.isFocused
         button.assignmentID = item.assignmentID
         button.focus = focus
@@ -912,7 +1254,7 @@ private struct ZoneTabButton: NSViewRepresentable {
         button.configureMenu = configureMenu
         button.sizeAction = sizeAction
         button.beginPress = beginPress
-        let title = item.title.flatMap { $0.isEmpty ? nil : $0 } ?? item.appName
+        let title = Self.windowTitle(for: item)
         let label = showZoneName ? "\(item.zoneName) · \(title)" : title
         let displayedLabel = showsNames ? label : ""
         if button.title != displayedLabel { button.title = displayedLabel }
@@ -937,8 +1279,11 @@ private struct ZoneTabButton: NSViewRepresentable {
 
 // NSButtonCell adds its own image inset; tab icons should touch the item edge.
 final class ZoneTabButtonCell: NSButtonCell {
+    var usesNotchLayout = false
+
     override func drawTitle(_ title: NSAttributedString, withFrame frame: NSRect, in controlView: NSView) -> NSRect {
-        let textFrame = CGRect(x: controlView.bounds.minX + 30, y: frame.minY,
+        let adjustment: CGFloat = usesNotchLayout ? (controlView.isFlipped ? -0.75 : 0.75) : 0
+        let textFrame = CGRect(x: controlView.bounds.minX + 30, y: frame.minY + adjustment,
                                width: max(0, controlView.bounds.width - 36), height: frame.height)
         return super.drawTitle(title, withFrame: textFrame, in: controlView)
     }
@@ -981,6 +1326,17 @@ final class ZoneTabNativeButton: NSButton {
         guard let window else { return }
         showContextMenu(at: window.convertPoint(toScreen: event.locationInWindow), inputUptime: event.timestamp)
     }
+
+    func contextMenuAnchor() -> CGPoint? {
+        guard let window else { return nil }
+        if !visibleRect.isEmpty {
+            return window.convertPoint(toScreen: convert(CGPoint(x: visibleRect.midX, y: visibleRect.midY), to: nil))
+        }
+        guard let viewport = enclosingScrollView?.contentView, !viewport.visibleRect.isEmpty else { return nil }
+        let point = CGPoint(x: viewport.visibleRect.midX, y: viewport.visibleRect.midY)
+        return window.convertPoint(toScreen: viewport.convert(point, to: nil))
+    }
+
     func showContextMenu(at point: CGPoint, inputUptime: Double? = nil) {
         let start = inputUptime ?? ProcessInfo.processInfo.systemUptime
         guard let menu = makeContextMenu() else { return }
@@ -1028,8 +1384,8 @@ final class ZoneTabNativeButton: NSButton {
     }
 
     override func accessibilityPerformPress() -> Bool {
-        guard let assignmentID else { return false }
-        focus?(assignmentID)
+        guard isEnabled, let assignmentID, let focus else { return false }
+        focus(assignmentID)
         return true
     }
 }

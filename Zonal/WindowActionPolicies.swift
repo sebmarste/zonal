@@ -83,14 +83,12 @@ struct ZoneReflowPolicy {
         Set(current.zones.filter { zone in
             guard let previous, previous.id == current.id,
                   let old = previous.zones.first(where: { $0.id == zone.id }) else { return true }
+            let oldOwner = ZoneTabGroupPolicy.owner(for: old, profile: previous)
+            let newOwner = ZoneTabGroupPolicy.owner(for: zone, profile: current)
             return previous.zoneSpacing != current.zoneSpacing
-                || old.windowPresentation != zone.windowPresentation
-                || old.peekWidth != zone.peekWidth || old.peekDirection != zone.peekDirection
-                || old.tabStyle != zone.tabStyle
-                || old.tabBorderWidth != zone.tabBorderWidth
-                || ZoneTabGroupPolicy.owner(for: old, profile: previous)?.id != ZoneTabGroupPolicy.owner(for: zone, profile: current)?.id
-                || ZoneTabGroupPolicy.owner(for: old, profile: previous)?.tabStyle != ZoneTabGroupPolicy.owner(for: zone, profile: current)?.tabStyle
-                || ZoneTabGroupPolicy.owner(for: old, profile: previous)?.tabBorderWidth != ZoneTabGroupPolicy.owner(for: zone, profile: current)?.tabBorderWidth
+                || previous.appearance(for: old) != current.appearance(for: zone)
+                || oldOwner?.id != newOwner?.id
+                || oldOwner.map { previous.appearance(for: $0) } != newOwner.map { current.appearance(for: $0) }
                 || old.frame != zone.frame || old.displayRoleID != zone.displayRoleID
         }.map(\.id))
     }
@@ -100,7 +98,8 @@ struct ZoneReflowPolicy {
         guard assignment.managementMode == .managed, zones.contains(assignment.zoneID),
               !busyZones.contains(assignment.zoneID),
               let zone = profile.zones.first(where: { $0.id == assignment.zoneID }),
-              includeOverlap || zone.windowPresentation == .peekStack || ZoneTabGroupPolicy.owner(for: zone, profile: profile) != nil,
+              includeOverlap || profile.appearance(for: zone).presentation == .peekStack
+                || ZoneTabGroupPolicy.owner(for: zone, profile: profile) != nil,
               assignment.fitsZone(in: profile.id) else { return false }
         return true
     }

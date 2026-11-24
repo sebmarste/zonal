@@ -296,10 +296,6 @@ struct ZoneCard: View {
     var zoneID: ZoneID
     @Binding var name: String
     @Binding var isMain: Bool
-    @Binding var presentation: ZonePresentationOption
-    @Binding var peekWidth: Double
-    @Binding var peekDirection: ZonePeekDirection
-    @Binding var tabBorderWidth: Double
     var canDelete: Bool
     var select: () -> Void
     var moveBefore: (ZoneID) -> Void
@@ -339,53 +335,11 @@ struct ZoneCard: View {
                 .buttonStyle(.plain)
                 .help("The main zone is the fallback for windows without a zone. Its appearance takes priority when zones share tabs.")
 
-                Picker("Presentation", selection: $presentation) {
-                    ForEach(ZonePresentationOption.allCases, id: \.self) { option in
-                        Text(option.rawValue).tag(option)
-                    }
-                }
-                .labelsHidden()
-                .frame(width: 110)
-
                 Button(role: .destructive, action: deleteAction) {
                     Image(systemName: "trash")
                 }
                 .buttonStyle(.borderless)
                 .disabled(!canDelete)
-            }
-            if presentation == .tabShelf || presentation == .tabFrame {
-                if presentation == .tabFrame {
-                    HStack {
-                        Slider(value: $tabBorderWidth, in: ZoneTabMetrics.borderWidthRange, step: 1) { Text("Frame border") }
-                        Text("\(Int(tabBorderWidth)) pt")
-                            .monospacedDigit()
-                            .frame(width: 48, alignment: .trailing)
-                    }
-                }
-                Text("Zones with the same frame and display share tabs automatically. Choose which windows appear under Profiles → Appearance → Overlapping zone tabs. The main zone’s appearance and border size take priority when it has tabs enabled.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Text("Tabs follow the switcher’s most-recent-first order. Fitted windows share the space beside the tabs.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            if presentation == .peekStack {
-                HStack {
-                    Picker("Peek edge", selection: $peekDirection) {
-                        ForEach(ZonePeekDirection.allCases) { direction in
-                            Text(direction.title).tag(direction)
-                        }
-                    }
-                    Slider(value: $peekWidth, in: 8...160, step: 4) {
-                        Text("Peek offset")
-                    }
-                    Text("\(Int(peekWidth)) pt")
-                        .monospacedDigit()
-                        .frame(width: 48, alignment: .trailing)
-                }
-                Text("Windows share one size; switching only changes their position. Peek strips use at most 40% of the zone.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
         }
         .padding(12)
@@ -409,6 +363,47 @@ struct ZoneCard: View {
     }
 }
 
+struct FrameBorderControl: View {
+    @Binding var width: Double
+    var commit: () -> Void
+
+    var body: some View {
+        HStack {
+            Slider(value: $width, in: ZoneTabMetrics.borderWidthRange, step: 1,
+                   onEditingChanged: { if !$0 { commit() } }) {
+                Text("Frame border width")
+            }
+            Text("\(Int(width)) pt")
+                .monospacedDigit()
+                .frame(width: 48, alignment: .trailing)
+        }
+    }
+}
+
+struct ZonePeekControls: View {
+    @Binding var width: Double
+    @Binding var direction: ZonePeekDirection
+    var commit: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Picker("Peek edge", selection: Binding(get: { direction }, set: { direction = $0; commit() })) {
+                ForEach(ZonePeekDirection.allCases) { direction in
+                    Text(direction.title).tag(direction)
+                }
+            }
+            HStack {
+                Slider(value: $width, in: 8...160, step: 4, onEditingChanged: { if !$0 { commit() } }) {
+                    Text("Peek offset")
+                }
+                Text("\(Int(width)) pt")
+                    .monospacedDigit()
+                    .frame(width: 48, alignment: .trailing)
+            }
+        }
+    }
+}
+
 struct ProfileListRow: View {
     var profileID: String
     @Binding var name: String
@@ -425,6 +420,8 @@ struct ProfileListRow: View {
     var activateAction: () -> Void
     var deleteAction: () -> Void
 
+    @FocusState private var isNameFocused: Bool
+
     var body: some View {
         HStack(spacing: 10) {
             Image(systemName: "line.3.horizontal")
@@ -434,6 +431,10 @@ struct ProfileListRow: View {
                 TextField("Profile", text: $name)
                     .textFieldStyle(.plain)
                     .font(.body.weight(.semibold))
+                    .focused($isNameFocused)
+                    .onChange(of: isNameFocused) { _, focused in
+                        if focused { selectAction() }
+                    }
                 if displaySetups.isEmpty {
                     Text("No captured display setup")
                         .font(.caption)
@@ -475,6 +476,7 @@ struct ProfileListRow: View {
             }
             Button("Apply now", action: activateAction)
                 .buttonStyle(.link)
+                .help("Apply this window layout. The desktop menu bar follows the display-matched profile.")
             Button(role: .destructive, action: deleteAction) {
                 Label("Delete profile \(name)", systemImage: "trash")
                     .labelStyle(.iconOnly)

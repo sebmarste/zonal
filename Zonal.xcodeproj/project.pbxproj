@@ -30,6 +30,7 @@
 		A00100000000000000000003 /* DefaultProfiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00200000000000000000003 /* DefaultProfiles.swift */; };
 		A00100000000000000000004 /* LayoutEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00200000000000000000004 /* LayoutEngine.swift */; };
 		A00100000000000000000005 /* ProfileManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00200000000000000000005 /* ProfileManager.swift */; };
+		C02100000000000000000001 /* NativeMenuBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = C02200000000000000000001 /* NativeMenuBar.swift */; };
 		A00100000000000000000006 /* PersistenceStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00200000000000000000006 /* PersistenceStore.swift */; };
 		A00100000000000000000008 /* PermissionsController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00200000000000000000008 /* PermissionsController.swift */; };
 		A00100000000000000000010 /* WindowRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00200000000000000000010 /* WindowRegistry.swift */; };
@@ -109,6 +110,7 @@
 		A00200000000000000000003 /* DefaultProfiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DefaultProfiles.swift; sourceTree = "<group>"; };
 		A00200000000000000000004 /* LayoutEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LayoutEngine.swift; sourceTree = "<group>"; };
 		A00200000000000000000005 /* ProfileManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileManager.swift; sourceTree = "<group>"; };
+		C02200000000000000000001 /* NativeMenuBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMenuBar.swift; sourceTree = "<group>"; };
 		A00200000000000000000006 /* PersistenceStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersistenceStore.swift; sourceTree = "<group>"; };
 		A00200000000000000000008 /* PermissionsController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PermissionsController.swift; sourceTree = "<group>"; };
 		A00200000000000000000010 /* WindowRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowRegistry.swift; sourceTree = "<group>"; };
@@ -209,6 +211,7 @@
 				A00200000000000000000003 /* DefaultProfiles.swift */,
 				A00200000000000000000004 /* LayoutEngine.swift */,
 				A00200000000000000000005 /* ProfileManager.swift */,
+				C02200000000000000000001 /* NativeMenuBar.swift */,
 				A00200000000000000000006 /* PersistenceStore.swift */,
 				A00200000000000000000008 /* PermissionsController.swift */,
 				A00200000000000000000010 /* WindowRegistry.swift */,
@@ -387,6 +390,7 @@
 				A00100000000000000000003 /* DefaultProfiles.swift in Sources */,
 				A00100000000000000000004 /* LayoutEngine.swift in Sources */,
 				A00100000000000000000005 /* ProfileManager.swift in Sources */,
+				C02100000000000000000001 /* NativeMenuBar.swift in Sources */,
 				A00100000000000000000006 /* PersistenceStore.swift in Sources */,
 				A00100000000000000000008 /* PermissionsController.swift in Sources */,
 				A00100000000000000000010 /* WindowRegistry.swift in Sources */,

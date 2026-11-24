@@ -7,10 +7,20 @@ protocol DisplaySnapshotProviding {
 
 struct MacDisplaySnapshotProvider: DisplaySnapshotProviding {
     func currentSnapshot() -> DisplaySnapshot {
+        let menuBarAutoHides = NativeMenuBar.desktopAutoHides
+        let menuBarHeight = NSStatusBar.system.thickness
         let displays = NSScreen.screens.map { screen in
             let screenNumber = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
             let displayID = UInt32(truncating: screenNumber ?? 0)
             let quartzFrame = CGDisplayBounds(displayID)
+            let notchDepth = screen.safeAreaInsets.top
+            let notchAreas = [screen.auxiliaryTopLeftArea, screen.auxiliaryTopRightArea].compactMap { area in
+                area.map {
+                    CGRect(x: quartzFrame.minX + $0.minX - screen.frame.minX,
+                           y: quartzFrame.minY + screen.frame.maxY - $0.maxY,
+                           width: $0.width, height: $0.height)
+                }
+            }
             let leftInset = screen.visibleFrame.minX - screen.frame.minX
             let rightInset = screen.frame.maxX - screen.visibleFrame.maxX
             let topInset = screen.frame.maxY - screen.visibleFrame.maxY
@@ -35,7 +45,9 @@ struct MacDisplaySnapshotProvider: DisplaySnapshotProviding {
                 persistentID: uuid,
                 name: screen.localizedName,
                 rotation: CGDisplayRotation(displayID),
-                isBuiltIn: CGDisplayIsBuiltin(displayID) != 0
+                isBuiltIn: CGDisplayIsBuiltin(displayID) != 0,
+                menuBarAutoHides: menuBarAutoHides, menuBarHeight: menuBarHeight,
+                notchAreas: notchAreas, notchDepth: notchDepth
             )
         }
         return DisplaySnapshot(displays: displays)

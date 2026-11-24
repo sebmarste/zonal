@@ -98,7 +98,8 @@ final class WorkspaceStateService {
                 let context = self.workspaceContext()
                 let changedZones = previousZones.union(context.windows.filter { changedIDs.contains($0.id) }
                     .compactMap { self.assignment(for: $0, context: context)?.zoneID })
-                for zone in context.profile.zones where (zone.windowPresentation != .overlap || self.tabOwner(for: zone, context: context) != nil) && changedZones.contains(zone.id) {
+                for zone in context.profile.zones where (context.profile.appearance(for: zone).presentation != .overlap
+                    || self.tabOwner(for: zone, context: context) != nil) && changedZones.contains(zone.id) {
                     self.onZonePresentationNeedsLayout?(zone.id)
                 }
             }
@@ -664,14 +665,14 @@ final class WorkspaceStateService {
         guard profileManager.matchedProfile(for: context.snapshot) != nil else {
             recordTabSnapshotState(reason: "unmatched-display-profile", profileID: context.profile.id); return []
         }
-        guard context.profile.zones.contains(where: { $0.windowPresentation == .tabs }) else {
+        guard context.profile.zones.contains(where: { context.profile.appearance(for: $0).presentation.isTabbed }) else {
             recordTabSnapshotState(reason: "tabs-disabled", profileID: context.profile.id); return []
         }
         let assignmentMap = assignmentsByWindowID(context: context)
         let state = store.loadZoneStackState()
         let focused = focusedAssignmentID(context: context, assignmentByWindowID: assignmentMap)
         let snapshots: [ZoneTabSnapshot] = context.profile.zones.compactMap { zone in
-            guard zone.windowPresentation == .tabs,
+            guard context.profile.appearance(for: zone).presentation.isTabbed,
                   tabOwner(for: zone, context: context)?.id == zone.id,
                   let display = display(for: zone, context: context) else { return nil }
             let members = context.profile.zones.filter { tabOwner(for: $0, context: context)?.id == zone.id }
@@ -728,7 +729,7 @@ final class WorkspaceStateService {
                 ).compactMap { byID[$0] }
             }
             return ZoneTabSnapshot(zoneID: zone.id, edge: appearance.edge,
-                layout: ZoneTabLayout(zoneFrame: layoutEngine.zoneFrame(for: zone, in: display.placementFrame, spacing: context.profile.zoneSpacing), edge: appearance.edge, style: zone.tabStyle, borderWidth: zone.tabBorderWidth),
+                layout: tabLayout(for: zone, display: display, profile: context.profile, edge: appearance.edge),
                 items: ownItems, showsNames: appearance.showsNames, outlineStyle: WindowOutlineStyle(configuration: store.loadConfiguration()),
                 hasFittedWindows: !fittedWindowIDs.isEmpty, otherZoneItems: otherItems, stackItems: stackItems,
                 fittedWindowIDs: fittedWindowIDs,
@@ -745,6 +746,15 @@ final class WorkspaceStateService {
         recordTabSnapshotState(reason: snapshots.isEmpty ? "no-eligible-windows" : "ready",
                                profileID: context.profile.id, count: snapshots.count)
         return snapshots
+    }
+
+    private func tabLayout(for zone: Zone, display: DisplaySnapshot.Display, profile: DisplayProfile,
+                           edge: ZoneTabEdge) -> ZoneTabLayout {
+        let appearance = profile.appearance(for: zone)
+        let frame = layoutEngine.zoneFrame(for: zone, in: display.placementFrame, spacing: profile.zoneSpacing)
+        let startsAtTop = zone.frame.roundedToPercentStep().y <= 0
+        return ZoneTabLayout(zoneFrame: frame, edge: edge, style: appearance.presentation.tabStyle, borderWidth: appearance.tabBorderWidth,
+                             topOf: startsAtTop ? display : nil)
     }
 
     private func tabOwner(for zone: Zone, context: WorkspaceContext) -> Zone? {
@@ -925,9 +935,12 @@ final class WorkspaceStateService {
         case .zoneFit:
             let zoneFrame = layoutEngine.zoneFrame(for: zone, in: display.placementFrame, spacing: context.profile.zoneSpacing)
             if let owner = tabOwner(for: zone, context: context) {
-                return (ZoneTabLayout(zoneFrame: layoutEngine.zoneFrame(for: owner, in: display.placementFrame, spacing: profile.zoneSpacing), edge: store.loadConfiguration().tabAppearance(for: profile).edge, style: owner.tabStyle, borderWidth: owner.tabBorderWidth).windowFrame, display.placementFrame)
+                let edge = store.loadConfiguration().tabAppearance(for: profile).edge
+                return (tabLayout(for: owner, display: display, profile: profile, edge: edge).windowFrame,
+                        display.placementFrame)
             }
-            guard zone.windowPresentation == .peekStack,
+            let appearance = profile.appearance(for: zone)
+            guard appearance.presentation == .peekStack,
                   let stackAssignments else {
                 return (zoneFrame, display.placementFrame)
             }
@@ -941,13 +954,13 @@ final class WorkspaceStateService {
             let available = Set(fitted.map(\.id))
             let ordered = history.filter(available.contains)
                 + fitted.map(\.id).filter { !history.contains($0) }
-            let frames = ZonePeekStackLayoutPolicy(preferredPeekWidth: CGFloat(min(160, max(8, zone.peekWidth)))).frames(
+            let frames = ZonePeekStackLayoutPolicy(preferredPeekWidth: CGFloat(min(160, max(8, appearance.peekWidth)))).frames(
                 in: zoneFrame,
                 assignmentIDs: ordered,
                 // Custom/unplaced focus must not replace the last focused peek member.
                 activeAssignmentID: [activeAssignmentID, state.activeAssignmentByZone[zone.id]]
                     .compactMap { $0 }.first(where: available.contains) ?? ordered.first,
-                direction: zone.peekDirection
+                direction: appearance.peekDirection
             )
             return (frames[assignment.id] ?? zoneFrame, display.placementFrame)
         case .custom(_, let roleID, let normalizedDisplayFrame):

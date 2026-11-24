@@ -497,6 +497,8 @@ enum PersistenceValidation {
         try unique(value.hotkeys.map(\.id))
         for profile in value.profiles {
             guard profile.zoneSpacing.isFinite, DisplayProfile.zoneSpacingRange.contains(profile.zoneSpacing) else { throw Invalid.references }
+            guard ZoneTabMetrics.borderWidthRange.contains(profile.zoneAppearance.tabBorderWidth),
+                  (8...160).contains(profile.zoneAppearance.peekWidth) else { throw Invalid.references }
             guard !profile.id.isEmpty, !profile.zones.isEmpty else { throw Invalid.identifiers }
             try unique(profile.zones.map(\.id))
             try unique(profile.displayRoles.map(\.id))

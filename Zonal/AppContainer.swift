@@ -20,10 +20,14 @@ final class AppContainer: ObservableObject {
     @Published private(set) var windowManagementRevision = 0
     @Published private(set) var launchAtLoginState: LaunchAtLoginState = .disabled
     @Published private(set) var launchAtLoginErrorMessage: String?
+    @Published private(set) var nativeMenuBarError: String?
+    @Published private(set) var desktopMenuBarAutoHides: Bool?
     @Published private(set) var healthFindings: [ZonalHealthFinding] = []
 
     private let permissions = PermissionsController()
     private let launchAtLoginService: LaunchAtLoginServicing = SystemLaunchAtLoginService()
+    private let nativeMenuBar = NativeMenuBar()
+    private var nativeMenuBarObserver: NSObjectProtocol?
     let store = PersistenceStore()
     lazy var profileManager = ProfileManager(store: store)
     private lazy var layoutEngine = LayoutEngine()
@@ -152,11 +156,14 @@ final class AppContainer: ObservableObject {
         isStarted = true
         store.bootstrap()
         if store.readOnlyReason != nil {
+            applyNativeMenuBar()
             DispatchQueue.main.async { SettingsWindowController.shared.show() }
             return true
         }
         applyTheme()
         lastAppliedConfiguration = store.loadConfiguration()
+        applyNativeMenuBar()
+        desktopMenuBarAutoHides = NativeMenuBar.desktopAutoHides
         workspaceState.start()
         appliedPresentationProfile = workspaceState.currentProfileContext().profile
         workspaceState.onZonePresentationNeedsLayout = { [weak self] zone in
@@ -242,7 +249,9 @@ final class AppContainer: ObservableObject {
             self?.zoneTabs.windowDragChanged(id)
         }
         restoreEngine.onUndoChanged = { [weak self] in self?.windowManagementRevision &+= 1 }
+        restoreEngine.onDisplaySetupSettled = { [weak self] in self?.applyNativeMenuBar() }
         restoreEngine.start()
+        observeNativeMenuBar()
         windowMovementObserver.start()
         startLocalAutomation()
         DispatchQueue.main.async { [weak self] in
@@ -265,6 +274,14 @@ final class AppContainer: ObservableObject {
         isStarted = false
         if let terminationObserver { NotificationCenter.default.removeObserver(terminationObserver) }
         terminationObserver = nil
+        if let observer = nativeMenuBarObserver {
+            DistributedNotificationCenter.default().removeObserver(observer)
+        }
+        nativeMenuBarObserver = nil
+        if !nativeMenuBar.apply(profile: nil) {
+            Self.logger.warning("Could not restore the desktop menu bar preference; recovery will retry on launch")
+        }
+        desktopMenuBarAutoHides = nil
         hotkeys.stop()
         restoreEngine.stop()
         windowMovementObserver.stop()
@@ -328,6 +345,7 @@ final class AppContainer: ObservableObject {
             }
         }
         profileManager.reloadProfiles()
+        applyNativeMenuBar()
         refreshMenuStatus()
         restoreEngine.applyProfileNow(profileID)
     }
@@ -363,6 +381,7 @@ final class AppContainer: ObservableObject {
         let configuration = store.loadConfiguration()
         let prior = previous ?? lastAppliedConfiguration
         lastAppliedConfiguration = configuration
+        applyNativeMenuBar()
         hotkeys.refreshCaptureSnapshot()
         if prior?.theme != configuration.theme { applyTheme() }
         if prior?.showActiveWindowOutline != configuration.showActiveWindowOutline
@@ -390,6 +409,36 @@ final class AppContainer: ObservableObject {
         zoneTabs.refresh()
         windowManagementRevision &+= 1
         refreshMenuStatus()
+    }
+
+    private func applyNativeMenuBar() {
+        guard isStarted else { return }
+        let profile = store.readOnlyReason == nil ? profileManager.matchedProfile(for: profileManager.currentSnapshot()) : nil
+        let error = nativeMenuBar.apply(profile: profile) ? nil : "Zonal couldn’t change the macOS desktop menu bar setting."
+        if nativeMenuBarError != error { nativeMenuBarError = error }
+    }
+
+    private func observeNativeMenuBar() {
+        nativeMenuBarObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NativeMenuBar.hidingChanged, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.nativeMenuBarDidChange() }
+        }
+    }
+
+    private func nativeMenuBarDidChange() {
+        guard isStarted, store.readOnlyReason == nil else { return }
+        CFPreferencesSynchronize(kCFPreferencesAnyApplication, kCFPreferencesCurrentUser, kCFPreferencesAnyHost)
+        let autoHides = NativeMenuBar.desktopAutoHides
+        guard desktopMenuBarAutoHides != autoHides else { return }
+        desktopMenuBarAutoHides = autoHides
+        guard !workspaceState.isSessionRecoveryActive else { return }
+        workspaceState.reconcile()
+        let displays = profileManager.currentSnapshot()
+        for zone in profileManager.matchedProfile(for: displays)?.zones ?? [] {
+            restoreEngine.scheduleZoneReflow(zone.id, includeOverlap: true)
+        }
+        zoneTabs.requestRefresh()
     }
 
     private func applyTheme() {

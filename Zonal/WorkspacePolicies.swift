@@ -734,6 +734,8 @@ struct ConfigurationEditor {
             if profile.zones.isEmpty {
                 profile.zones = [Zone(id: .main, name: "Main", frame: .full)]
             }
+            profile.zoneAppearance.tabBorderWidth = ZoneTabMetrics.clampedBorderWidth(profile.zoneAppearance.tabBorderWidth)
+            profile.zoneAppearance.peekWidth = min(160, max(8, profile.zoneAppearance.peekWidth))
 
             var seenZoneIDs = Set<ZoneID>()
             for zoneIndex in profile.zones.indices {
@@ -747,7 +749,8 @@ struct ConfigurationEditor {
                 if profile.zones[zoneIndex].name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     profile.zones[zoneIndex].name = "Zone \(zoneIndex + 1)"
                 }
-                profile.zones[zoneIndex].tabBorderWidth = ZoneTabMetrics.clampedBorderWidth(profile.zones[zoneIndex].tabBorderWidth)
+                profile.zones[zoneIndex].tabBorderWidth = profile.zones[zoneIndex].tabBorderWidth
+                    .map(ZoneTabMetrics.clampedBorderWidth)
                 profile.zones[zoneIndex].frame = profile.zones[zoneIndex].frame.roundedToPercentStep()
                 if profile.zones[zoneIndex].displayRoleID == nil,
                    let firstRoleID = profile.displayRoles.first?.id {

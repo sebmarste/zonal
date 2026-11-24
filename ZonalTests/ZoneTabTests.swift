@@ -5,6 +5,334 @@ import XCTest
 
 @MainActor
 final class ZoneTabTests: XCTestCase {
+    func testNativeMenuBarAppliesOnlyOnProfileActivationAndRestoresSystemChoice() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let original = NativeMenuBar.Preferences(desktop: nil, controlCenterOption: nil, fullScreenVisible: true)
+        var preferences = original
+        var writes: [Bool] = []
+        var succeeds = false
+        let controller = NativeMenuBar(overrideURL: url, read: { preferences }, set: { desired, _ in
+            guard succeeds else { return false }
+            writes.append(desired.autoHides)
+            preferences = desired
+            return true
+        })
+        var ultrawide = try XCTUnwrap(ZonalConfiguration.default.profiles.first)
+        XCTAssertNil(ultrawide.nativeMenuBarPreference)
+        ultrawide.nativeMenuBarPreference = .autoHide
+        var laptop = ultrawide
+        laptop.id = "laptop"
+        laptop.nativeMenuBarPreference = .alwaysShow
+        let decoded = try JSONDecoder().decode(DisplayProfile.self, from: JSONEncoder().encode(laptop))
+        XCTAssertEqual(decoded.nativeMenuBarPreference, .alwaysShow)
+        XCTAssertEqual(NativeMenuBar.systemOption(desktopAutoHide: true, fullScreenVisible: false), 0)
+        XCTAssertEqual(NativeMenuBar.systemOption(desktopAutoHide: true, fullScreenVisible: true), 1)
+        XCTAssertEqual(NativeMenuBar.systemOption(desktopAutoHide: false, fullScreenVisible: false), 2)
+        XCTAssertEqual(NativeMenuBar.systemOption(desktopAutoHide: false, fullScreenVisible: true), 3)
+
+        XCTAssertFalse(controller.apply(profile: ultrawide))
+        succeeds = true
+        XCTAssertTrue(controller.apply(profile: ultrawide))
+        XCTAssertTrue(controller.apply(profile: ultrawide))
+        XCTAssertTrue(controller.apply(profile: laptop))
+        XCTAssertTrue(controller.apply(profile: ultrawide))
+        XCTAssertTrue(controller.apply(profile: nil))
+        XCTAssertEqual(writes, [true, false, true, false])
+        XCTAssertEqual(preferences, original)
+
+        XCTAssertTrue(controller.apply(profile: ultrawide))
+        preferences = original.overridingDesktop(false)
+        XCTAssertTrue(controller.apply(profile: nil))
+        XCTAssertEqual(writes, [true, false, true, false, true], "Honor a manual change made while overridden")
+        XCTAssertEqual(preferences, original.overridingDesktop(false))
+    }
+
+    func testNativeMenuBarRecoversAfterRestartAndInterruptedPreferenceWrites() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let original = NativeMenuBar.Preferences(desktop: nil, controlCenterOption: nil, fullScreenVisible: false)
+        var preferences = original
+        var interrupted = false
+        func makeController() -> NativeMenuBar {
+            NativeMenuBar(overrideURL: url, read: { preferences }, set: { desired, _ in
+                XCTAssertTrue(FileManager.default.fileExists(atPath: url.path), "Record ownership before changing macOS")
+                if interrupted {
+                    preferences.desktop = desired.desktop
+                    return false
+                }
+                preferences = desired
+                return true
+            })
+        }
+        var profile = try XCTUnwrap(ZonalConfiguration.default.profiles.first)
+        profile.nativeMenuBarPreference = .autoHide
+        XCTAssertTrue(makeController().apply(profile: profile))
+        XCTAssertEqual(preferences, original.overridingDesktop(true))
+        let relaunched = makeController()
+        XCTAssertTrue(relaunched.apply(profile: profile))
+        XCTAssertTrue(relaunched.apply(profile: nil))
+        XCTAssertEqual(preferences, original)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+
+        interrupted = true
+        XCTAssertFalse(makeController().apply(profile: profile))
+        XCTAssertEqual(preferences.desktop, true)
+        XCTAssertNil(preferences.controlCenterOption)
+        interrupted = false
+        XCTAssertTrue(makeController().apply(profile: nil))
+        XCTAssertEqual(preferences, original)
+
+        XCTAssertTrue(makeController().apply(profile: profile))
+        let manual = NativeMenuBar.Preferences(desktop: true, controlCenterOption: 1, fullScreenVisible: true)
+        preferences = manual
+        XCTAssertTrue(makeController().apply(profile: nil))
+        XCTAssertEqual(preferences, manual)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+
+        let invalid = Data("invalid".utf8)
+        try invalid.write(to: url)
+        XCTAssertFalse(makeController().apply(profile: profile))
+        XCTAssertEqual(try Data(contentsOf: url), invalid)
+        XCTAssertEqual(preferences, manual)
+    }
+
+    func testReclaimedTopStripUsesNotchSidesAndSafeWindowPlacement() throws {
+        let screen = CGRect(x: -1500, y: 120, width: 1500, height: 980)
+        let left = CGRect(x: -1500, y: 120, width: 660, height: 38)
+        let right = CGRect(x: -660, y: 120, width: 660, height: 38)
+        let display = DisplaySnapshot.Display(id: 2, frame: screen, visibleFrame: screen, scale: 2,
+            menuBarAutoHides: true, menuBarHeight: 24, notchAreas: [left, right], notchDepth: 38)
+        let zone = display.placementFrame
+        XCTAssertEqual(zone.minY, 158)
+        for style in ZoneTabStyle.allCases {
+            let layout = ZoneTabLayout(zoneFrame: zone, edge: .top, style: style, topOf: display)
+            let model = ZoneTabSnapshot(zoneID: .main, edge: .top, layout: layout, items: [], showsClock: true)
+            let parts = model.presentationParts()
+            let tabs = try XCTUnwrap(parts.first { $0.part == .menuBarTabs })
+            let controls = try XCTUnwrap(parts.first { $0.part == .menuBarControls })
+            XCTAssertTrue(left.contains(tabs.layout.stripFrame))
+            XCTAssertTrue(right.contains(controls.layout.stripFrame))
+            let bandBottom = style == .frame ? layout.windowFrame.minY : left.maxY
+            XCTAssertEqual(tabs.layout.stripFrame.midY, (left.minY + bandBottom) / 2)
+            XCTAssertEqual(controls.layout.stripFrame.midY, tabs.layout.stripFrame.midY)
+            XCTAssertFalse(tabs.showsClock)
+            XCTAssertTrue(controls.showsClock)
+            let backing = try XCTUnwrap(parts.first { $0.part == .backing })
+            let surface = try XCTUnwrap(backing.backingSurface)
+            XCTAssertTrue(surface.contains(tabs.layout.stripFrame.union(controls.layout.stripFrame)))
+            XCTAssertEqual(surface.maxY, style == .frame ? zone.maxY : left.maxY)
+            XCTAssertNil(tabs.backingSurface)
+            XCTAssertNil(controls.backingSurface)
+            XCTAssertEqual(layout.windowFrame.minY, zone.minY + (style == .shelf ? 4 : 0))
+            XCTAssertLessThan(layout.windowFrame.minY, ZoneTabLayout(zoneFrame: zone, edge: .top, style: style).windowFrame.minY)
+            XCTAssertEqual(layout.windowFrame.maxY, ZoneTabLayout(zoneFrame: zone, edge: .top, style: style).windowFrame.maxY)
+            XCTAssertEqual(tabs.panelFrame(), tabs.layout.stripFrame.insetBy(dx: -12, dy: -12))
+        }
+        let rightZone = CGRect(x: -640, y: zone.minY, width: 640, height: zone.height)
+        let rightLayout = ZoneTabLayout(zoneFrame: rightZone, edge: .top, topOf: display)
+        XCTAssertEqual(rightLayout.menuBarSpace?.tabs.minX, rightZone.minX)
+        XCTAssertNil(rightLayout.menuBarSpace?.controls)
+        let blocked = CGRect(x: -800, y: zone.minY, width: 100, height: zone.height)
+        XCTAssertNil(ZoneTabLayout(zoneFrame: blocked, edge: .top, topOf: display).menuBarSpace)
+        XCTAssertNil(ZoneTabLayout(zoneFrame: zone, edge: .bottom, topOf: display).menuBarSpace)
+        var shown = display
+        shown.menuBarAutoHides = false
+        XCTAssertNil(ZoneTabLayout(zoneFrame: zone, edge: .top, topOf: shown).menuBarSpace)
+        var flat = display
+        flat.notchDepth = 0
+        let flatLayout = ZoneTabLayout(zoneFrame: flat.placementFrame, edge: .top, topOf: flat)
+        let flatModel = ZoneTabSnapshot(zoneID: .main, edge: .top, layout: flatLayout, items: [], showsClock: true)
+        let combined = try XCTUnwrap(flatModel.presentationParts().first)
+        XCTAssertEqual(flatModel.presentationParts().count, 1)
+        XCTAssertEqual(combined.part, .standard)
+        XCTAssertTrue(combined.showsClock)
+        XCTAssertEqual(combined.layout.stripFrame, CGRect(x: screen.minX, y: screen.minY, width: screen.width, height: 32))
+        XCTAssertTrue(try XCTUnwrap(combined.backingSurface).contains(combined.layout.stripFrame))
+
+        let unevenZone = CGRect(x: -970, y: zone.minY, width: 720, height: zone.height)
+        let uneven = ZoneTabLayout(zoneFrame: unevenZone, edge: .top, topOf: display)
+        var tabsOnly = ZoneTabSnapshot(zoneID: .main, edge: .top, layout: uneven, items: [],
+                                       systemControls: .init(isEnabled: true, items: []))
+        XCTAssertEqual(tabsOnly.presentationParts().first { $0.part == .menuBarTabs }?.layout.stripFrame.minX, right.minX)
+        tabsOnly.showsClock = true
+        XCTAssertEqual(tabsOnly.presentationParts().first { $0.part == .menuBarTabs }?.layout.stripFrame.minX, unevenZone.minX)
+    }
+
+    func testReclaimedFrameOnlyExtendsBelowNotchWhenTabRowAndBorderNeedMoreHeight() {
+        let displayFrame = CGRect(x: 180, y: -200, width: 1200, height: 700)
+        let notchDepth: CGFloat = 32
+        let display = DisplaySnapshot.Display(id: 1, frame: displayFrame, visibleFrame: displayFrame, scale: 2,
+            menuBarAutoHides: true, menuBarHeight: 24, notchAreas: [
+                CGRect(x: 180, y: -200, width: 525, height: notchDepth),
+                CGRect(x: 855, y: -200, width: 525, height: notchDepth)
+            ], notchDepth: notchDepth)
+        let zone = display.placementFrame
+        for (border, extraHeight) in [(0.0, 0.0), (7, 0), (8, 0), (9, 1), (20, 12)] {
+            let layout = ZoneTabLayout(zoneFrame: zone, edge: .top, borderWidth: border, topOf: display)
+            XCTAssertEqual(layout.windowFrame.minY, zone.minY + extraHeight, "Border width \(border)")
+            XCTAssertEqual(layout.menuBarSpace?.band.height, notchDepth)
+        }
+    }
+
+    func testNotchPanelsRiseAboveOnlyTheHiddenStripAndYieldToVisibleMenuBar() {
+        let display = CGRect(x: 100, y: 200, width: 1500, height: 1000)
+        let frame = CGRect(x: 100, y: 200, width: 1500, height: 38)
+        let status = Int(CGWindowLevelForKey(.statusWindow))
+        let menu = Int(CGWindowLevelForKey(.mainMenuWindow))
+        let strip = ZoneTabVisibleWindow(key: .init(pid: 1, number: 1), frame: frame,
+                                         level: status, ownerName: "MenuBarAgent")
+        let visibleBar = ZoneTabVisibleWindow(key: .init(pid: 1, number: 2), frame: frame, level: menu)
+        let dismissing = ZoneTabVisibleWindow(key: .init(pid: 1, number: 3), frame: frame.offsetBy(dx: 0, dy: -36), level: menu)
+        let policy = ZoneTabMenuBarOrdering()
+        XCTAssertEqual(policy.raisedLevel(on: display, visible: [strip]), status + 1)
+        XCTAssertNil(policy.raisedLevel(on: display, visible: [strip, visibleBar]))
+        XCTAssertNil(policy.raisedLevel(on: display, visible: [strip, dismissing]))
+        XCTAssertNil(policy.raisedLevel(on: display.offsetBy(dx: display.width, dy: 0), visible: [strip]))
+    }
+
+    func testNotchPanelOrderingYieldsToDragAndReturnsToTheFittedBackingAnchor() throws {
+        let frame = CGRect(x: 0, y: 0, width: 1200, height: 700)
+        let display = DisplaySnapshot.Display(id: 1, frame: frame, visibleFrame: frame, scale: 2,
+            menuBarAutoHides: true, menuBarHeight: 24, notchAreas: [
+                CGRect(x: 0, y: 0, width: 525, height: 38), CGRect(x: 675, y: 0, width: 525, height: 38)
+            ], notchDepth: 38)
+        let layout = ZoneTabLayout(zoneFrame: display.placementFrame, edge: .top, topOf: display)
+        let items = (1...3).map { switcherItem(assignmentID: UUID(), windowID: UInt32($0), zoneID: .main) }
+        let model = ZoneTabSnapshot(zoneID: .main, edge: .top, layout: layout, items: items)
+        let tabs = try XCTUnwrap(model.presentationParts().first { $0.part == .menuBarTabs })
+        let windows = try items.map { item in
+            ZoneTabVisibleWindow(key: .init(pid: try XCTUnwrap(item.identity.processIdentifier),
+                                          number: try XCTUnwrap(item.identity.cgWindowID)), frame: layout.windowFrame)
+        }
+        var custom = windows[0]
+        custom.frame = custom.frame.insetBy(dx: 50, dy: 20)
+        let fitted = windows[1]
+        let olderFitted = windows[2]
+        var drag = ZoneTabVisibleWindow(key: .init(pid: 5, number: 90),
+                                        frame: CGRect(x: 50, y: 6, width: 350, height: 300))
+        let policy = ZoneTabVisibilityPolicy()
+        let elevated = Int(CGWindowLevelForKey(.statusWindow)) + 1
+        func order(visible: [ZoneTabVisibleWindow], dragged: ZoneTabVisibleWindow? = nil,
+                   level: Int?) -> ZoneTabVisibilityPolicy.PanelOrder {
+            policy.panelOrder(for: tabs, visible: visible, target: custom.key, dragged: dragged,
+                              ignoredWindowIDs: [], menuBarLevel: level)
+        }
+        XCTAssertEqual(order(visible: [custom, fitted, olderFitted], level: elevated), .raised(elevated))
+        XCTAssertEqual(order(visible: [custom, fitted, olderFitted, drag], dragged: drag, level: elevated), .below(drag.key))
+        drag.frame.origin.x = 700
+        XCTAssertEqual(order(visible: [custom, fitted, olderFitted, drag], dragged: drag, level: elevated), .raised(elevated))
+        XCTAssertEqual(order(visible: [custom, fitted, olderFitted], level: nil), .below(olderFitted.key))
+    }
+
+    func testNotchTabsUseFixedWidthAndScrollWithoutShiftingAlignment() throws {
+        let screen = CGRect(x: 0, y: 0, width: 1200, height: 500)
+        let display = DisplaySnapshot.Display(id: 1, frame: screen, visibleFrame: screen, scale: 2,
+            menuBarAutoHides: true, menuBarHeight: 24,
+            notchAreas: [CGRect(x: 0, y: 0, width: 525, height: 38), CGRect(x: 675, y: 4, width: 525, height: 31)],
+            notchDepth: 38)
+        let layout = ZoneTabLayout(zoneFrame: display.placementFrame, edge: .top, topOf: display)
+        let items = ["Ardia", String(repeating: "Long title ", count: 30), "Finder", "Terminal", "Safari"]
+            .enumerated().map { index, title in
+            var item = switcherItem(assignmentID: UUID(), windowID: UInt32(index + 1), zoneID: .main)
+            item.title = title
+            return item
+        }
+        let model = ZoneTabSnapshot(zoneID: .main, edge: .top, layout: layout, items: items, showsClock: true,
+                                    systemControls: .init(isEnabled: true, items: [.volume, .network]))
+        let parts = model.presentationParts()
+        let tabs = try XCTUnwrap(parts.first { $0.part == .menuBarTabs })
+        let controls = try XCTUnwrap(parts.first { $0.part == .menuBarControls })
+        var focusedAssignment: UUID?
+        func host(for part: ZoneTabSnapshot) -> (NSPanel, ZoneTabHostingView) {
+            let panel = ZoneTabController.makePanel()
+            let host = ZoneTabHostingView(rootView: ZoneTabStripView(snapshot: part, focus: { focusedAssignment = $0 }))
+            host.sizingOptions = []
+            panel.contentView = host
+            panel.setFrame(CGRect(origin: .zero, size: part.panelFrame().size), display: false)
+            host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
+            return (panel, host)
+        }
+        let (tabPanel, tabHost) = host(for: tabs)
+        let (controlPanel, controlHost) = host(for: controls)
+        defer { tabPanel.orderOut(nil); controlPanel.orderOut(nil) }
+
+        func views(in view: NSView) -> [NSView] {
+            [view] + view.subviews.flatMap { views(in: $0) }
+        }
+        let buttons = views(in: tabHost).compactMap { $0 as? ZoneTabNativeButton }
+        let byID = Dictionary(uniqueKeysWithValues: buttons.compactMap { button in
+            button.assignmentID.map { ($0, button) }
+        })
+        let short = try XCTUnwrap(byID[items[0].assignmentID])
+        let long = try XCTUnwrap(byID[items[1].assignmentID])
+        XCTAssertEqual(short.bounds.width, 156, accuracy: 0.5)
+        XCTAssertEqual(long.bounds.width, short.bounds.width, accuracy: 0.5)
+        XCTAssertEqual(buttons.count, items.count)
+        let strip = tabs.layout.stripFrame.offsetBy(dx: -tabs.panelFrame().minX, dy: -tabs.panelFrame().minY)
+        XCTAssertEqual(short.convert(short.bounds, to: tabHost).minX, strip.minX + 10 + 24 + 4, accuracy: 0.5)
+        let scroll = try XCTUnwrap(views(in: tabHost).compactMap { $0 as? NSScrollView }.first)
+        let clip = scroll.contentView
+        let lastItem = try XCTUnwrap(items.last)
+        let last = try XCTUnwrap(byID[lastItem.assignmentID])
+        XCTAssertGreaterThan(last.convert(last.bounds, to: tabHost).minX, strip.maxX)
+        XCTAssertTrue(last.visibleRect.isEmpty)
+        let clippedAnchor = try XCTUnwrap(last.contextMenuAnchor())
+        let viewport = tabPanel.convertToScreen(clip.convert(clip.visibleRect, to: nil))
+        XCTAssertEqual(clippedAnchor.x, viewport.midX, accuracy: 0.5)
+        XCTAssertEqual(clippedAnchor.y, viewport.midY, accuracy: 0.5)
+        XCTAssertTrue(last.accessibilityPerformPress())
+        XCTAssertEqual(focusedAssignment, lastItem.assignmentID)
+        let document = try XCTUnwrap(scroll.documentView)
+        clip.scroll(to: CGPoint(x: document.frame.width - clip.bounds.width, y: clip.bounds.minY))
+        scroll.reflectScrolledClipView(clip)
+        XCTAssertLessThanOrEqual(last.convert(last.bounds, to: tabHost).maxX, strip.maxX - 10 + 0.5)
+        let visibleAnchor = try XCTUnwrap(last.contextMenuAnchor())
+        let visibleTab = tabPanel.convertToScreen(last.convert(last.visibleRect, to: nil))
+        XCTAssertEqual(visibleAnchor.x, visibleTab.midX, accuracy: 0.5)
+        XCTAssertNotEqual(visibleAnchor, clippedAnchor)
+        let controlViews = views(in: controlHost).filter { $0 is SystemControlNativeButton || $0 is ZoneTabClockField }
+        XCTAssertEqual(controlViews.count, 3)
+        let clock = try XCTUnwrap(controlViews.compactMap { $0 as? ZoneTabClockField }.first)
+        XCTAssertTrue(clock.stringValue.contains("  "), "The notch clock has room for the date and time")
+        let expectedCenter = layout.windowFrame.minY / 2
+        for view in controlViews {
+            let center = view.convert(view.bounds, to: controlHost).midY + controls.panelFrame().minY
+            XCTAssertEqual(center, expectedCenter, accuracy: 1 / controlPanel.backingScaleFactor,
+                           String(describing: type(of: view)))
+        }
+        for button in buttons {
+            let center = button.convert(button.bounds, to: tabHost).midY + tabs.panelFrame().minY
+            XCTAssertEqual(center, expectedCenter, accuracy: 0.5)
+        }
+        var narrowControls = controls
+        let fullTextWidth = (clock.stringValue as NSString).size(withAttributes: [.font: SystemControlImages.font]).width
+        narrowControls.layout.stripFrame.size.width = fullTextWidth + 44
+        let (narrowPanel, narrowHost) = host(for: narrowControls)
+        defer { narrowPanel.orderOut(nil) }
+        let narrowClock = try XCTUnwrap(views(in: narrowHost).compactMap { $0 as? ZoneTabClockField }.first)
+        XCTAssertFalse(narrowClock.stringValue.contains("  "), "Use time only when the date cannot fit")
+        narrowControls.systemControls = .init(isEnabled: true, items: [])
+        let (clockOnlyPanel, clockOnlyHost) = host(for: narrowControls)
+        defer { clockOnlyPanel.orderOut(nil) }
+        let fullClock = try XCTUnwrap(views(in: clockOnlyHost).compactMap { $0 as? ZoneTabClockField }.first)
+        XCTAssertTrue(fullClock.stringValue.contains("  "), "Empty controls should leave room for the date")
+    }
+
+    func testNotchScrollFadesOnlyWhereTabsExtendPastTheViewport() {
+        for (origin, width, leading, trailing) in [
+            (0.0, 520.0, false, false), (-12, 300, false, true),
+            (0, 300, false, true), (120, 300, true, true), (220, 300, true, false),
+            (235, 300, true, false)
+        ] {
+            let edges = ZoneTabScrollEdges(visible: CGRect(x: origin, y: 0, width: width, height: 24),
+                                           contentWidth: 520)
+            XCTAssertEqual(edges.leading, leading, "origin \(origin)")
+            XCTAssertEqual(edges.trailing, trailing, "origin \(origin)")
+        }
+    }
+
     func testTabStripBackgroundMenuCoversBlankSpaceAndZoneIconButNotControls() throws {
         for edge in ZoneTabEdge.allCases {
             let layout = ZoneTabLayout(zoneFrame: CGRect(x: 0, y: 0, width: 800, height: 500), edge: edge, style: .shelf)
@@ -957,7 +1285,7 @@ final class ZoneTabTests: XCTestCase {
             let zone = profile.zones[0]
             let bounds = LayoutEngine().zoneFrame(for: zone, in: display, spacing: 16)
             let expected = presentation == .tabs
-                ? ZoneTabLayout(zoneFrame: bounds, edge: config.tabEdge, style: zone.tabStyle, borderWidth: zone.tabBorderWidth).windowFrame
+                ? ZoneTabLayout(zoneFrame: bounds, edge: config.tabEdge, style: zone.tabStyle, borderWidth: config.profiles[0].appearance(for: zone).tabBorderWidth).windowFrame
                 : bounds
             XCTAssertEqual(service.targetFrame(for: assignments[0], profile: profile, snapshot: snapshot)?.frame, expected)
             if presentation == .tabs {
@@ -1420,10 +1748,50 @@ final class ZoneTabTests: XCTestCase {
         }
     }
 
+    func testProfileZoneDefaultsPreserveExistingMixedLayoutsAndDriveReflow() throws {
+        let legacy = DisplayProfile(id: "uw", name: "UW", mainZoneID: .main, zones: [
+            Zone(id: .main, name: "Main", frame: .full, windowPresentation: .tabs,
+                 peekWidth: 48, peekDirection: .left, tabBorderWidth: 4),
+            Zone(id: .left, name: "Left", frame: NormalizedFrame(x: 0, y: 0, width: 0.5, height: 1),
+                 windowPresentation: .tabs, peekWidth: 48, peekDirection: .left, tabBorderWidth: 4),
+            Zone(id: .right, name: "Right", frame: NormalizedFrame(x: 0.5, y: 0, width: 0.5, height: 1),
+                 windowPresentation: .peekStack, peekWidth: 64, peekDirection: .right, tabBorderWidth: 8)
+        ])
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        var stored = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(legacy)) as? [String: Any])
+        stored.removeValue(forKey: "zoneAppearance")
+        let profile = try decoder.decode(DisplayProfile.self, from: JSONSerialization.data(withJSONObject: stored))
+        XCTAssertEqual(profile.zoneAppearance, ProfileZoneAppearance(presentation: .tabFrame, tabBorderWidth: 4))
+        XCTAssertNil(profile.zones[0].windowPresentation)
+        XCTAssertNil(profile.zones[1].tabBorderWidth)
+        XCTAssertEqual(profile.zones.map { profile.appearance(for: $0) }, legacy.zones.map { legacy.appearance(for: $0) })
+        XCTAssertEqual(try decoder.decode(DisplayProfile.self, from: encoder.encode(profile)), profile)
+        XCTAssertEqual(ZoneTabGroupPolicy.owner(for: profile.zones[0], profile: profile)?.id, .main)
+        var saved = try XCTUnwrap(JSONSerialization.jsonObject(with: encoder.encode(profile)) as? [String: Any])
+        let savedZones = try XCTUnwrap(saved["zones"] as? [[String: Any]])
+        XCTAssertEqual(savedZones[0]["windowPresentation"] as? String, ZoneWindowPresentation.tabs.rawValue)
+        XCTAssertEqual(savedZones[0]["tabBorderWidth"] as? Double, 4)
+        saved.removeValue(forKey: "zoneAppearance")
+        saved["zones"] = savedZones.map { $0.filter { $0.key != "inheritedAppearance" } }
+        XCTAssertEqual(try decoder.decode(DisplayProfile.self, from: JSONSerialization.data(withJSONObject: saved)), profile)
+
+        var updated = profile
+        updated.zoneAppearance.presentation = .tabShelf
+        updated.zoneAppearance.tabBorderWidth = 12
+        XCTAssertEqual(ZoneReflowPolicy.changedZones(from: profile, to: updated), [.main, .left])
+        XCTAssertEqual(updated.appearance(for: updated.zones[0]).presentation, .tabShelf)
+        XCTAssertEqual(updated.appearance(for: updated.zones[2]).presentation, .peekStack)
+        XCTAssertEqual(updated.appearance(for: updated.zones[2]).tabBorderWidth, 8)
+        updated.zones[2].tabBorderWidth = nil
+        XCTAssertEqual(updated.appearance(for: updated.zones[2]).tabBorderWidth, 12)
+    }
+
     func testBorderDefaultsClampingAndPersistence() throws {
         var zone = Zone(id: .main, name: "Main", frame: .full, windowPresentation: .tabs)
         XCTAssertEqual(zone.tabStyle, .frame)
-        XCTAssertEqual(zone.tabBorderWidth, 7)
+        XCTAssertEqual(ProfileZoneAppearance().tabBorderWidth, 7)
+        XCTAssertNil(zone.tabBorderWidth)
         XCTAssertEqual(ZoneTabStyle.allCases, [.shelf, .frame])
         for width in [0.0, 7, 24] {
             zone.tabBorderWidth = width

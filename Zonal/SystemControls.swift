@@ -68,6 +68,7 @@ enum SystemControlItem: String, Codable, CaseIterable, Identifiable, Sendable {
 }
 
 struct SystemControlLayout: Equatable {
+    static let overflowWidth: CGFloat = 26
     var direct: [SystemControlItem]
     var overflow: [SystemControlItem]
 
@@ -82,7 +83,7 @@ struct SystemControlLayout: Equatable {
         // Reserve only an overflow button; there is no separate Zonal button.
         for item in items {
             let next = direct + [item]
-            guard width(next) + 26 <= budget else { break }
+            guard width(next) + Self.overflowWidth <= budget else { break }
             direct = next
         }
         overflow = Array(items.dropFirst(direct.count))
@@ -264,6 +265,7 @@ enum SystemAudio {
 @MainActor
 final class SystemControlMonitor: ObservableObject {
     static let shared = SystemControlMonitor()
+    nonisolated static let hasInternalBattery = readBattery() != nil
     @Published private(set) var battery: SystemBattery?
     @Published private(set) var network = "Checking connection…"
     @Published private(set) var volume: Float?
@@ -388,35 +390,25 @@ final class SystemControlMonitor: ObservableObject {
     }
 }
 
-@MainActor
-enum NativeMenuBarAccess {
-    static func reveal() {
-        // Use the user's native menu-focus shortcut without changing global auto-hide preferences.
-        for down in [true, false] {
-            let event = CGEvent(keyboardEventSource: nil, virtualKey: 120, keyDown: down)
-            event?.flags = .maskControl
-            event?.post(tap: .cghidEventTap)
-        }
-    }
-}
-
 struct SystemControlStrip: View {
-    var settings: SystemControlSettings
+    var items: [SystemControlItem]
     var availableWidth: CGFloat
     var vertical: Bool
     @ObservedObject private var monitor = SystemControlMonitor.shared
 
     var body: some View {
-        let layout = SystemControlLayout(items: settings.visibleItems(hasBattery: monitor.battery != nil), availableWidth: availableWidth, vertical: vertical)
+        let layout = SystemControlLayout(items: items, availableWidth: availableWidth, vertical: vertical)
         HStack(spacing: 0) {
             ForEach(layout.direct) { item in
                 SystemControlButton(symbol: monitor.symbol(for: item), label: item.title,
                     battery: item == .battery ? monitor.battery : nil, width: item.controlWidth,
-                    tooltip: item == .network ? monitor.network : item == .battery ? "Battery \(monitor.battery?.percent ?? 0)%" : item.title,
+                    tooltip: item == .network ? monitor.network
+                        : item == .battery ? monitor.battery.map { "Battery \($0.percent)%" } ?? "Battery status unavailable"
+                        : item.title,
                     items: [item])
             }
             if !layout.overflow.isEmpty {
-                SystemControlButton(symbol: "ellipsis", label: "More system controls", battery: nil, width: 26,
+                SystemControlButton(symbol: "ellipsis", label: "More system controls", battery: nil, width: SystemControlLayout.overflowWidth,
                                     tooltip: "More system controls", items: layout.overflow)
             }
         }

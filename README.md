@@ -12,7 +12,7 @@ windows within each zone, and switch directly to the window you need.
   windows in your current zone.
 - **Keep several windows in one area.** Put reference documents or browser windows
   in a tabbed zone beside your main work. Choose Overlap, Peek stack, Tab shelf,
-  or Tab frame independently for each zone.
+  or Tab frame as a profile default and override it for individual zones.
 - **Save layouts for different setups.** Keep an editor on one side and reference
   material on the other, or use overlapping zones. Save separate profiles for
   your laptop screen and external displays, with optional spacing between zones.
@@ -33,13 +33,15 @@ Zonal is currently a **public beta**. It runs locally, without an account, analy
 | [![Dark mode with zone spacing, a top tab shelf, and the All Windows switcher](docs/images/overlap-panel.png)](docs/images/overlap-panel.png) | [![Dragging a Finder window over zone drop targets](docs/images/drag-to-assign.png)](docs/images/drag-to-assign.png) |
 | <ul><li>Mix presentations across zones (Overlap left; Tab shelf right, tabs at the top).</li><li>Leave space between and around zones (16 pt spacing).</li><li>Switch across all windows (All Windows switcher).</li><li>Match your desktop’s appearance (dark mode; active-window outline off).</li></ul> | <ul><li>Move a window into a zone and resize it (drop on Fit to Zone).</li><li>Move a window while keeping its size (drop elsewhere in the zone).</li></ul> |
 
-The optional **Profiles → Appearance → Show clock in main stack tab bar** setting
+The optional **Profiles → Appearance → Tab bar → Show clock in main tab bar** setting
 (off by default) displays the date and time in the shared tab bar containing the
 main zone, even when another zone comes forward. It updates each minute using
 the system’s locale and short time format. Horizontal bars place it at the right;
 vertical bars place it at the top. It requires a nonempty stack with Tabs
-presentation. Clicking the clock has no action. Zone spacing and tab appearance
-are also configured per profile in Appearance.
+presentation. Clicking the clock has no action. Set zone type, frame border,
+and spacing under **Profiles → Appearance → Zone defaults**. Select a zone in
+the profile’s **Zone layout** to change its display or override its appearance.
+Find **Zone targets while dragging** in **General**.
 
 ## Install
 
@@ -82,16 +84,22 @@ For larger changes, open an issue first to discuss the problem. See
 
 ## System controls
 
-Open **Settings → Profiles → Appearance → System controls in main stack**.
+Open **Settings → Profiles → Appearance → Tab bar → Show system controls in main tab bar**.
 Enable Tabs presentation for the main zone, then choose Volume, Bluetooth,
 Network and Battery. The strip uses that order, followed by the clock. Settings
 belong to each profile. The clock toggle remains separate. Narrow or vertical
 strips collect remaining controls under an ellipsis; desktops omit the internal battery.
 
 Right-click blank tab-strip space or a zone icon to open the Zonal menu.
-It also offers **Show macOS Menu Bar**, using macOS’s Control–F2
-menu-focus shortcut (which must be enabled in Keyboard Shortcuts). Configure
-native menu bar auto-hide in macOS; Zonal does not change that global setting.
+
+Under **Settings → Profiles → Appearance → macOS menu bar**, choose **Use macOS
+setting**, **Always show on desktop**, or **Auto-hide on desktop**. The display-matched profile
+controls this macOS desktop setting across all displays. Top tabs can use the
+space while the bar is hidden. **Apply now** applies a window layout, and the
+menu bar still follows the display match. Changes made in macOS while an override
+is active take effect until the next profile activation. Choosing the system
+setting, leaving the override, or quitting Zonal releases it.
+
 Controls open anchored Zonal panels with background refresh while open. Use the
 header gear to open the matching macOS settings. Panels grow and shrink with
 their content; scrolling is reserved for content taller than the screen. Escape,

@@ -1,11 +1,9 @@
 import AppKit
 import SwiftUI
-import UniformTypeIdentifiers
 
 struct ProfileLayoutEditor: View {
     @Binding var profile: DisplayProfile
     @Binding var selectedZoneID: ZoneID?
-    var mainZoneID: ZoneID?
     var commit: () -> Void
 
     @State private var dragStartFrames: [ZoneID: NormalizedFrame] = [:]
@@ -13,115 +11,191 @@ struct ProfileLayoutEditor: View {
     @State private var snapGuides: [ZoneSnapGuide] = []
 
     var body: some View {
-        VStack(spacing: 0) {
-            if !profile.displayRoles.isEmpty {
-                ProfileDisplayOverview(
-                    profile: $profile,
-                    selectedZoneID: $selectedZoneID,
-                    commit: commit
-                )
-                .frame(height: profile.displayRoles.count > 1 ? 168 : 118)
-                .padding(14)
-                Divider()
-            }
-            if let selectedZone, !profile.displayRoles.isEmpty {
-                HStack {
-                    Text(selectedZone.name)
-                        .font(.headline)
-                    Spacer()
-                    Picker("Display", selection: displayRoleBinding(zoneID: selectedZone.id)) {
-                        ForEach(profile.displayRoles) { role in
-                            Text(role.name).tag(role.id)
-                        }
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Zone layout").font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            if profile.displayRoles.isEmpty {
+                displayCanvas(roleID: .workspace, descriptor: nil)
+            } else {
+                ForEach(profile.displayRoles) { role in
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(role.name).font(.subheadline.weight(.semibold))
+                        displayCanvas(roleID: role.id, descriptor: role.descriptor)
                     }
-                    .pickerStyle(.menu)
-                    .frame(maxWidth: 320)
                 }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 12)
-                Divider()
             }
-            GeometryReader { proxy in
-                let displayRect = fittedDisplayRect(in: proxy.size)
-                ZStack(alignment: .topLeading) {
-                    Rectangle()
-                        .fill(Color(nsColor: .controlBackgroundColor).opacity(0.58))
+            if let selectedZone {
+                Divider()
+                zoneSettings(selectedZone)
+            }
+        }
+        .padding(16)
+        .onAppear {
+            if selectedZone == nil { selectedZoneID = profile.mainZoneID }
+        }
+    }
 
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color.white)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .stroke(Color.primary.opacity(0.16), lineWidth: 1.5)
-                        )
-                        .frame(width: displayRect.width, height: displayRect.height)
-                        .position(x: displayRect.midX, y: displayRect.midY)
-
-                    ForEach(profile.zones.filter { ($0.displayRoleID ?? editingRoleID) == editingRoleID }) { zone in
-                        let previewWidth = CGFloat(profile.displayRoles.first { $0.id == editingRoleID }?.descriptor.width ?? 1920)
-                        let rect = LayoutEngine().zoneFrame(for: zone, in: displayRect,
-                            spacing: profile.zoneSpacing * displayRect.width / max(1, previewWidth))
-                        let isSelected = zone.id == selectedZoneID
-                        ZoneRectView(
-                            zone: zone,
-                            rect: rect,
-                            isSelected: isSelected,
-                            isMain: zone.id == mainZoneID,
-                            select: { selectedZoneID = zone.id },
-                            drag: dragGesture(zoneID: zone.id, displayRect: displayRect),
-                            resize: resizeGesture(zoneID: zone.id, displayRect: displayRect)
-                        )
+    private func displayCanvas(roleID: DisplayRoleID, descriptor: DisplayDescriptor?) -> some View {
+        let displayZones = zones(on: roleID)
+        return GeometryReader { proxy in
+            let displayRect = fittedDisplayRect(in: proxy.size, descriptor: descriptor)
+            ZStack(alignment: .topLeading) {
+                RoundedRectangle(cornerRadius: 12)
+                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.58))
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(nsColor: .windowBackgroundColor))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.16), lineWidth: 1.5)
                     }
+                    .frame(width: displayRect.width, height: displayRect.height)
+                    .position(x: displayRect.midX, y: displayRect.midY)
 
+                ForEach(displayZones) { zone in
+                    let previewWidth = CGFloat(descriptor?.width ?? 1920)
+                    let rect = LayoutEngine().zoneFrame(for: zone, in: displayRect,
+                        spacing: profile.zoneSpacing * displayRect.width / max(1, previewWidth))
+                    ZoneRectView(
+                        zone: zone,
+                        rect: rect,
+                        isSelected: zone.id == selectedZoneID,
+                        select: { selectedZoneID = zone.id },
+                        drag: dragGesture(zoneID: zone.id, roleID: roleID, displayRect: displayRect),
+                        resize: resizeGesture(zoneID: zone.id, roleID: roleID, displayRect: displayRect)
+                    )
+                }
+
+                SelectTargetOverlay(
+                    zones: displayZones,
+                    displayRect: displayRect,
+                    selectedZoneID: selectedZoneID,
+                    select: { selectedZoneID = $0 }
+                )
+                .zIndex(100)
+
+                if let selectedZone, displayRole(for: selectedZone) == roleID {
                     ZoneSnapGuides(guides: snapGuides, displayRect: displayRect)
                         .zIndex(110)
-
-                    SelectTargetOverlay(
-                        profile: profile,
+                    GeometryGuides(
+                        frame: selectedZone.frame,
                         displayRect: displayRect,
-                        displayRoleID: editingRoleID,
-                        selectedZoneID: selectedZoneID,
-                        select: { selectedZoneID = $0 }
+                        value: { percentValue(zoneID: selectedZone.id, dimension: $0) },
+                        allowedRange: { allowedRange(for: $0, zoneID: selectedZone.id, frame: selectedZone.frame) },
+                        commit: { dimension, value in
+                            commitPercent(value, zoneID: selectedZone.id, dimension: dimension)
+                        }
                     )
-                    .zIndex(100)
-
-                    if let selectedZone {
-                        GeometryGuides(
-                            frame: selectedZone.frame,
-                            displayRect: displayRect,
-                            value: { percentValue(zoneID: selectedZone.id, dimension: $0) },
-                            allowedRange: {
-                                allowedRange(for: $0, zoneID: selectedZone.id, frame: selectedZone.frame)
-                            },
-                            commit: { dimension, value in
-                                commitPercent(value, zoneID: selectedZone.id, dimension: dimension)
-                            }
-                        )
-                        .zIndex(120)
-                    }
+                    .zIndex(120)
                 }
             }
         }
-        .onAppear {
-            selectedZoneID = selectedZoneID ?? profile.mainZoneID
+        .frame(height: 320)
+    }
+
+    private func zoneSettings(_ zone: Zone) -> some View {
+        let defaults = profile.zoneAppearance
+        let appearance = profile.appearance(for: zone)
+        return VStack(alignment: .leading, spacing: 12) {
+            Picker("Zone", selection: $selectedZoneID) {
+                ForEach(profile.zones) { candidate in Text(candidate.name).tag(Optional(candidate.id)) }
+            }
+            if !profile.displayRoles.isEmpty {
+                Picker("Display", selection: displayRoleBinding(zoneID: zone.id)) {
+                    let currentRoleID = displayRole(for: zone)
+                    if !profile.displayRoles.contains(where: { $0.id == currentRoleID }) {
+                        Text("Unavailable display").tag(currentRoleID)
+                    }
+                    ForEach(profile.displayRoles) { role in Text(role.name).tag(role.id) }
+                }
+            }
+            Picker("Zone type", selection: presentationBinding(zoneID: zone.id)) {
+                Text("Use profile default (\(defaults.presentation.rawValue))").tag(nil as ZonePresentationOption?)
+                ForEach(ZonePresentationOption.allCases, id: \.self) { option in
+                    Text(option.rawValue).tag(Optional(option))
+                }
+            }
+            if appearance.presentation == .tabFrame {
+                Picker("Frame border", selection: borderOverrideBinding(zoneID: zone.id)) {
+                    Text("Use profile default (\(Int(defaults.tabBorderWidth)) pt)").tag(false)
+                    Text("Custom").tag(true)
+                }
+                if zone.tabBorderWidth != nil {
+                    FrameBorderControl(width: zoneValueBinding(zone.id, \.tabBorderWidth, default: defaults.tabBorderWidth),
+                                       commit: commit)
+                }
+            }
+            if appearance.presentation == .peekStack {
+                Toggle("Override profile peek settings", isOn: peekOverrideBinding(zoneID: zone.id))
+                if zone.peekWidth != nil || zone.peekDirection != nil {
+                    ZonePeekControls(width: zoneValueBinding(zone.id, \.peekWidth, default: defaults.peekWidth),
+                                     direction: zoneValueBinding(zone.id, \.peekDirection, default: defaults.peekDirection),
+                                     commit: commit)
+                }
+            }
         }
+        .pickerStyle(.menu)
+        .frame(maxWidth: 420, alignment: .leading)
     }
 
     private var selectedZone: Zone? {
-        guard let selectedZoneID else { return nil }
-        return profile.zones.first { $0.id == selectedZoneID }
+        profile.zones.first { $0.id == selectedZoneID }
     }
 
-    private var editingRoleID: DisplayRoleID {
-        selectedZone?.displayRoleID
-            ?? profile.displayRoles.first?.id
-            ?? .workspace
+    private func displayRole(for zone: Zone) -> DisplayRoleID {
+        guard let firstRole = profile.displayRoles.first else { return .workspace }
+        return zone.displayRoleID ?? firstRole.id
     }
 
-    private func dragGesture(zoneID: ZoneID, displayRect: CGRect) -> some Gesture {
+    private func zones(on roleID: DisplayRoleID) -> [Zone] {
+        profile.zones.filter { displayRole(for: $0) == roleID }
+    }
+
+    private func presentationBinding(zoneID: ZoneID) -> Binding<ZonePresentationOption?> {
+        Binding(get: {
+            guard let zone = profile.zones.first(where: { $0.id == zoneID }), zone.windowPresentation != nil else { return nil }
+            return ZonePresentationOption(zone: zone)
+        }, set: { option in
+            guard let index = profile.zones.firstIndex(where: { $0.id == zoneID }) else { return }
+            if let option { option.apply(to: &profile.zones[index]) }
+            else { profile.zones[index].useProfilePresentation() }
+            commit()
+        })
+    }
+
+    private func borderOverrideBinding(zoneID: ZoneID) -> Binding<Bool> {
+        Binding(get: { profile.zones.first { $0.id == zoneID }?.tabBorderWidth != nil }, set: { isCustom in
+            guard let index = profile.zones.firstIndex(where: { $0.id == zoneID }) else { return }
+            profile.zones[index].tabBorderWidth = isCustom ? profile.zoneAppearance.tabBorderWidth : nil
+            commit()
+        })
+    }
+
+    private func peekOverrideBinding(zoneID: ZoneID) -> Binding<Bool> {
+        Binding(get: {
+            guard let zone = profile.zones.first(where: { $0.id == zoneID }) else { return false }
+            return zone.peekWidth != nil || zone.peekDirection != nil
+        }, set: { isCustom in
+            guard let index = profile.zones.firstIndex(where: { $0.id == zoneID }) else { return }
+            profile.zones[index].peekWidth = isCustom ? profile.zoneAppearance.peekWidth : nil
+            profile.zones[index].peekDirection = isCustom ? profile.zoneAppearance.peekDirection : nil
+            commit()
+        })
+    }
+
+    private func zoneValueBinding<Value>(_ zoneID: ZoneID, _ keyPath: WritableKeyPath<Zone, Value?>,
+                                         default inherited: Value) -> Binding<Value> {
+        Binding(get: { profile.zones.first { $0.id == zoneID }?[keyPath: keyPath] ?? inherited }, set: { value in
+            guard let index = profile.zones.firstIndex(where: { $0.id == zoneID }) else { return }
+            profile.zones[index][keyPath: keyPath] = value
+        })
+    }
+
+    private func dragGesture(zoneID: ZoneID, roleID: DisplayRoleID, displayRect: CGRect) -> some Gesture {
         DragGesture()
             .onChanged { value in
                 guard let zoneIndex = profile.zones.firstIndex(where: { $0.id == zoneID }) else { return }
                 if dragStartFrames[zoneID] == nil {
+                    selectedZoneID = zoneID
                     dragStartFrames[zoneID] = profile.zones[zoneIndex].frame
                 }
                 guard let start = dragStartFrames[zoneID] else { return }
@@ -133,7 +207,7 @@ struct ProfileLayoutEditor: View {
                         height: start.height
                     ),
                     movingZoneID: zoneID,
-                    zones: zonesOnEditingDisplay,
+                    zones: zones(on: roleID),
                     horizontalThreshold: 6 / Double(max(1, displayRect.width)),
                     verticalThreshold: 6 / Double(max(1, displayRect.height)),
                     isDisabled: NSEvent.modifierFlags.contains(.option)
@@ -148,18 +222,19 @@ struct ProfileLayoutEditor: View {
             }
     }
 
-    private func resizeGesture(zoneID: ZoneID, displayRect: CGRect) -> some Gesture {
+    private func resizeGesture(zoneID: ZoneID, roleID: DisplayRoleID, displayRect: CGRect) -> some Gesture {
         DragGesture()
             .onChanged { value in
                 guard profile.zones.contains(where: { $0.id == zoneID }) else { return }
                 if resizeStartLayouts[zoneID] == nil {
+                    selectedZoneID = zoneID
                     resizeStartLayouts[zoneID] = Dictionary(
-                        uniqueKeysWithValues: zonesOnEditingDisplay.map { ($0.id, $0.frame) }
+                        uniqueKeysWithValues: zones(on: roleID).map { ($0.id, $0.frame) }
                     )
                 }
                 guard let startLayout = resizeStartLayouts[zoneID],
                       let start = startLayout[zoneID] else { return }
-                let startZones = zonesOnEditingDisplay.map { zone in
+                let startZones = zones(on: roleID).map { zone in
                     Zone(
                         id: zone.id,
                         name: zone.name,
@@ -198,7 +273,7 @@ struct ProfileLayoutEditor: View {
     }
 
     private var zonesOnEditingDisplay: [Zone] {
-        profile.zones.filter { ($0.displayRoleID ?? editingRoleID) == editingRoleID }
+        selectedZone.map { zones(on: displayRole(for: $0)) } ?? []
     }
 
     private func percentValue(zoneID: ZoneID, dimension: ZoneDimension) -> Int {
@@ -292,11 +367,10 @@ struct ProfileLayoutEditor: View {
         )
     }
 
-    private func fittedDisplayRect(in size: CGSize) -> CGRect {
+    private func fittedDisplayRect(in size: CGSize, descriptor: DisplayDescriptor?) -> CGRect {
         let inset: CGFloat = 28
         let topInset: CGFloat = 28
         let available = CGSize(width: max(1, size.width - inset * 2), height: max(1, size.height - inset - topInset))
-        let descriptor = profile.displayRoles.first { $0.id == editingRoleID }?.descriptor
         let aspect = descriptor.map {
             CGFloat($0.width) / max(1, CGFloat($0.height))
         } ?? CGFloat(16.0 / 10.0)
@@ -311,109 +385,11 @@ struct ProfileLayoutEditor: View {
     }
 }
 
-private struct ProfileDisplayOverview: View {
-    @Binding var profile: DisplayProfile
-    @Binding var selectedZoneID: ZoneID?
-    var commit: () -> Void
-
-    @State private var draggedZoneID: ZoneID?
-
-    var body: some View {
-        GeometryReader { proxy in
-            let canvas = CGRect(origin: .zero, size: proxy.size).insetBy(dx: 8, dy: 8)
-            ZStack(alignment: .topLeading) {
-                ForEach(Array(profile.displayRoles.enumerated()), id: \.element.id) { index, role in
-                    let rect = displayRect(for: role, index: index, in: canvas)
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(role.name)
-                            .font(.caption.weight(.semibold))
-                            .lineLimit(1)
-                        HStack(spacing: 5) {
-                            ForEach(zones(for: role.id)) { zone in
-                                Text(zone.name)
-                                    .font(.caption2.weight(.medium))
-                                    .lineLimit(1)
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 4)
-                                    .background(
-                                        zone.id == selectedZoneID
-                                            ? Color.accentColor.opacity(0.24)
-                                            : Color.primary.opacity(0.07),
-                                        in: Capsule()
-                                    )
-                                    .onTapGesture { selectedZoneID = zone.id }
-                                    .onDrag {
-                                        draggedZoneID = zone.id
-                                        return NSItemProvider(object: zone.id.rawValue as NSString)
-                                    }
-                            }
-                        }
-                    }
-                    .padding(9)
-                    .frame(width: rect.width, height: rect.height, alignment: .topLeading)
-                    .background(
-                        Color.accentColor.opacity(role.id == selectedRoleID ? 0.13 : 0.06),
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    )
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .stroke(
-                                Color.accentColor.opacity(role.id == selectedRoleID ? 0.58 : 0.25),
-                                lineWidth: role.id == selectedRoleID ? 1.5 : 1
-                            )
-                    }
-                    .position(x: rect.midX, y: rect.midY)
-                    .onTapGesture {
-                        selectedZoneID = zones(for: role.id).first?.id ?? selectedZoneID
-                    }
-                    .onDrop(of: [.text], isTargeted: nil) { _ in
-                        guard let draggedZoneID,
-                              let zoneIndex = profile.zones.firstIndex(where: { $0.id == draggedZoneID }) else {
-                            return false
-                        }
-                        profile.zones[zoneIndex].displayRoleID = role.id
-                        selectedZoneID = draggedZoneID
-                        self.draggedZoneID = nil
-                        commit()
-                        return true
-                    }
-                    .accessibilityLabel("\(role.name), \(zones(for: role.id).count) zones")
-                }
-            }
-        }
-    }
-
-    private var selectedRoleID: DisplayRoleID? {
-        guard let selectedZoneID else { return nil }
-        return profile.zones.first { $0.id == selectedZoneID }?.displayRoleID
-    }
-
-    private func zones(for roleID: DisplayRoleID) -> [Zone] {
-        profile.zones.filter { ($0.displayRoleID ?? profile.displayRoles.first?.id) == roleID }
-    }
-
-    private func displayRect(for role: DisplayRole, index: Int, in canvas: CGRect) -> CGRect {
-        if let frame = profile.setupBindings.last?.relativeFrames[role.descriptor.persistentID] {
-            return frame.rect(in: canvas)
-        }
-        let count = max(1, profile.displayRoles.count)
-        let spacing: CGFloat = 8
-        let width = (canvas.width - spacing * CGFloat(count - 1)) / CGFloat(count)
-        return CGRect(
-            x: canvas.minX + CGFloat(index) * (width + spacing),
-            y: canvas.minY,
-            width: width,
-            height: canvas.height
-        )
-    }
-}
-
 private struct SelectTargetOverlay: View {
     private let resolver = HotZoneResolver(topOffset: 16, edgePadding: 16)
 
-    var profile: DisplayProfile
+    var zones: [Zone]
     var displayRect: CGRect
-    var displayRoleID: DisplayRoleID
     var selectedZoneID: ZoneID?
     var select: (ZoneID) -> Void
 
@@ -421,12 +397,12 @@ private struct SelectTargetOverlay: View {
         let targets = targetFrames()
         ZStack(alignment: .topLeading) {
             ForEach(targets, id: \.zoneID) { target in
-                let zone = profile.zones.first { $0.id == target.zoneID }
+                let zone = zones.first { $0.id == target.zoneID }
                 Button {
                     select(target.zoneID)
                 } label: {
                     HStack(spacing: 10) {
-                        Text(ZoneNameResolver().name(for: target.zoneID, in: profile.zones))
+                        Text(ZoneNameResolver().name(for: target.zoneID, in: zones))
                             .font(.callout.weight(.semibold))
                             .lineLimit(1)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -455,12 +431,9 @@ private struct SelectTargetOverlay: View {
     }
 
     private func targetFrames() -> [ZoneFrame] {
-        let zones = profile.zones.filter {
-            ($0.displayRoleID ?? displayRoleID) == displayRoleID
-        }.map { zone in
-            ZoneFrame(zoneID: zone.id, frame: zone.frame.rect(in: displayRect))
-        }
-        return resolver.dropTargets(for: zones)
+        resolver.dropTargets(for: zones.map {
+            ZoneFrame(zoneID: $0.id, frame: $0.frame.rect(in: displayRect))
+        })
     }
 }
 
@@ -468,7 +441,6 @@ private struct ZoneRectView<Drag: Gesture, Resize: Gesture>: View {
     var zone: Zone
     var rect: CGRect
     var isSelected: Bool
-    var isMain: Bool
     var select: () -> Void
     var drag: Drag
     var resize: Resize

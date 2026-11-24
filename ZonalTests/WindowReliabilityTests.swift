@@ -317,6 +317,87 @@ final class WindowReliabilityTests: XCTestCase {
         XCTAssertFalse(service.isSessionRecoveryActive)
     }
 
+    func testUnmatchedWakeReleasesThePreviousMenuBarOverride() async throws {
+        struct Clock: ZonalClock {
+            let read: () -> Date
+            var now: Date { read() }
+        }
+        let store = PersistenceStore(supportDirectory: try directory())
+        store.bootstrap()
+        let configuration = store.loadConfiguration()
+        var oldProfile = try XCTUnwrap(configuration.profiles.first)
+        oldProfile.nativeMenuBarPreference = .autoHide
+        let original = NativeMenuBar.Preferences(desktop: false, controlCenterOption: 2, fullScreenVisible: false)
+        var preferences = original
+        let menuBar = NativeMenuBar(overrideURL: store.supportDirectory.appendingPathComponent("test-override.json"),
+            read: { preferences }, set: { desired, _ in preferences = desired; return true })
+        XCTAssertTrue(menuBar.apply(profile: oldProfile))
+
+        let manager = ProfileManager(store: store, displayProvider: Displays())
+        let registry = WindowRegistry()
+        let tracker = WindowTracker(registry: registry)
+        let controller = WindowController()
+        let service = WorkspaceStateService(profileManager: manager, layoutEngine: LayoutEngine(),
+            windowRegistry: registry, windowTracker: tracker, windowController: controller, store: store)
+        var now = Date()
+        let engine = RestoreEngine(profileManager: manager, windowRegistry: registry, windowTracker: tracker,
+            windowController: controller, workspaceState: service, store: store, clock: Clock(read: { now }))
+        defer { engine.stop() }
+        let settled = expectation(description: "Unmatched display setup was reconciled")
+        engine.onDisplaySetupSettled = {
+            let matched = manager.matchedProfile(for: manager.currentSnapshot())
+            XCTAssertNil(matched)
+            XCTAssertTrue(menuBar.apply(profile: matched))
+            settled.fulfill()
+        }
+        engine.scheduleRestore(trigger: .systemResume)
+        XCTAssertTrue(service.isSessionRecoveryActive)
+        XCTAssertTrue(preferences.autoHides)
+        now = now.addingTimeInterval(31)
+        await fulfillment(of: [settled], timeout: 2)
+        XCTAssertFalse(service.isSessionRecoveryActive)
+        XCTAssertEqual(preferences, original)
+    }
+
+    func testDisplayChangeWithoutAutoRestoreResumesQueuedZoneReflow() async throws {
+        let store = PersistenceStore(supportDirectory: try directory())
+        store.bootstrap()
+        var configuration = store.loadConfiguration()
+        configuration.behavior.restoreOnLaunch = false
+        configuration.behavior.restoreOnDisplayChange = false
+        XCTAssertTrue(store.saveConfiguration(configuration))
+        let drained = expectation(description: "Reflow reads the layout after the display transition")
+        var settled = false
+        var reflowObserved = false
+        let provider = Displays {
+            if settled && !reflowObserved {
+                reflowObserved = true
+                drained.fulfill()
+            }
+        }
+        let manager = ProfileManager(store: store, displayProvider: provider)
+        let registry = WindowRegistry(inventoryProvider: { completion in completion([], nil) })
+        let tracker = WindowTracker(registry: registry, focusedWindowProvider: { nil })
+        let controller = WindowController()
+        let service = WorkspaceStateService(profileManager: manager, layoutEngine: LayoutEngine(),
+            windowRegistry: registry, windowTracker: tracker, windowController: controller, store: store)
+        let engine = RestoreEngine(profileManager: manager, windowRegistry: registry, windowTracker: tracker,
+            windowController: controller, workspaceState: service, store: store)
+        tracker.start()
+        engine.start()
+        defer { engine.stop(); tracker.stop() }
+        engine.onDisplaySetupSettled = {
+            XCTAssertTrue(service.isDisplayTransitionActive)
+            settled = true
+        }
+        NotificationCenter.default.post(name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        XCTAssertTrue(service.isDisplayTransitionActive)
+        engine.scheduleZoneReflow(.main, immediately: true)
+        await fulfillment(of: [drained], timeout: 4)
+        XCTAssertTrue(settled)
+        XCTAssertFalse(service.isDisplayTransitionActive)
+    }
+
     func testDisplayHandoffKeepsCaptureFrozenAndCarriesOnlyDraggedWindowOptOut() throws {
         let store = PersistenceStore(supportDirectory: try directory())
         store.bootstrap()
@@ -562,13 +643,13 @@ final class WindowReliabilityTests: XCTestCase {
         let preview = try XCTUnwrap(service.targetFrame(for: second, profile: profile, snapshot: snapshot,
                                                         stackAssignments: [first, second], activeAssignmentID: second.id))
         XCTAssertEqual(before.frame.size, preview.frame.size)
-        XCTAssertEqual(preview.frame.minX - before.frame.minX, CGFloat(profile.zones[0].peekWidth))
+        XCTAssertEqual(preview.frame.minX - before.frame.minX, CGFloat(profile.appearance(for: profile.zones[0]).peekWidth))
         let oldForeground = try XCTUnwrap(service.targetFrame(for: first, profile: profile, snapshot: snapshot,
             stackAssignments: [first, second]))
         let oldBackground = try XCTUnwrap(service.targetFrame(for: first, profile: profile, snapshot: snapshot,
             stackAssignments: [first, second], activeAssignmentID: second.id))
         XCTAssertEqual(oldForeground.frame.size, oldBackground.frame.size)
-        XCTAssertEqual(oldForeground.frame.minX - oldBackground.frame.minX, CGFloat(profile.zones[0].peekWidth))
+        XCTAssertEqual(oldForeground.frame.minX - oldBackground.frame.minX, CGFloat(profile.appearance(for: profile.zones[0]).peekWidth))
         XCTAssertEqual(oldBackground.frame.minX, before.frame.minX)
         XCTAssertEqual(before.container, preview.container)
         XCTAssertEqual(store.loadZoneStackState(), history)
@@ -741,7 +822,11 @@ final class WindowReliabilityTests: XCTestCase {
     }
 
     private struct Displays: DisplaySnapshotProviding {
-        func currentSnapshot() -> DisplaySnapshot { DisplaySnapshot(displays: []) }
+        var onRead: () -> Void = {}
+        func currentSnapshot() -> DisplaySnapshot {
+            onRead()
+            return DisplaySnapshot(displays: [])
+        }
     }
 
     func testReadProjectionsDoNotDiscoverOrMutateAssignments() throws {

@@ -8,6 +8,61 @@ final class ZoneTabPrototypeRenderingTests: XCTestCase {
     private let output = URL(fileURLWithPath: "/tmp/zonal-tab-prototypes-rendering", isDirectory: true)
     private var exportsImages: Bool { ProcessInfo.processInfo.environment["ZONAL_TAB_SCREENSHOTS"] == "1" }
 
+    func testReclaimedMenuBarRendersOneRoundedBacking() throws {
+        let screen = CGRect(x: 0, y: 0, width: 1500, height: 500)
+        let left = CGRect(x: 0, y: 0, width: 660, height: 38)
+        let right = CGRect(x: 840, y: 0, width: 660, height: 38)
+        let display = DisplaySnapshot.Display(id: 1, frame: screen, visibleFrame: screen, scale: 2,
+            menuBarAutoHides: true, menuBarHeight: 24, notchAreas: [left, right], notchDepth: 38)
+        let layout = ZoneTabLayout(zoneFrame: display.placementFrame, edge: .top, topOf: display)
+        let items = ["Zonal / Configure Menu Bar and Notch Space", "Ardia", "Ardia", "~", "Ardia", "Downloads"]
+            .enumerated().map { index, title in
+            var item = switcherItem(assignmentID: UUID(), windowID: UInt32(index + 1), zoneID: .main)
+            item.title = title
+            item.isActive = index == 0
+            return item
+        }
+        let model = ZoneTabSnapshot(zoneID: .main, edge: .top, layout: layout, items: items, showsClock: true,
+            systemControls: .init(isEnabled: true, items: [.volume, .bluetooth, .network]))
+        let parts = model.presentationParts()
+        let backing = try XCTUnwrap(parts.first { $0.part == .backing })
+        let footprint = backing.panelFrame()
+        let surface = try XCTUnwrap(backing.backingSurface).offsetBy(dx: -footprint.minX, dy: -footprint.minY)
+        let bitmap = try render(ZoneTabStripView(snapshot: backing, focus: { _ in }),
+                                size: footprint.size, appearance: .aqua)
+        func alpha(_ point: CGPoint) throws -> CGFloat {
+            let x = Int(point.x / footprint.width * CGFloat(bitmap.pixelsWide))
+            let y = Int(point.y / footprint.height * CGFloat(bitmap.pixelsHigh))
+            return try XCTUnwrap(bitmap.colorAt(x: x, y: y)).alphaComponent
+        }
+        XCTAssertEqual(parts.filter { $0.backingSurface != nil }.count, 1)
+        XCTAssertLessThan(try alpha(CGPoint(x: 1, y: 1)), 0.01)
+        XCTAssertGreaterThan(try alpha(CGPoint(x: surface.midX, y: surface.minY + 16)), 0.99,
+                             "The frame's material continues between the tab and control regions")
+        let shadow = try alpha(CGPoint(x: surface.midX, y: surface.maxY + 2))
+        XCTAssertGreaterThan(shadow, 0.005)
+        XCTAssertLessThan(shadow, 0.3)
+        if exportsImages {
+            let canvas = ZStack(alignment: .topLeading) {
+                Color(red: 0.12, green: 0.55, blue: 0.54)
+                ForEach(parts, id: \.part) { part in
+                    ZoneTabStripView(snapshot: part, focus: { _ in })
+                        .offset(x: part.panelFrame().minX + 18, y: part.panelFrame().minY + 18)
+                }
+                RoundedRectangle(cornerRadius: 16).fill(.white)
+                    .frame(width: layout.windowFrame.width, height: layout.windowFrame.height)
+                    .offset(x: layout.windowFrame.minX + 18, y: layout.windowFrame.minY + 18)
+            }
+            .frame(width: screen.width + 36, height: 120, alignment: .topLeading)
+            .clipped()
+            for appearance in [NSAppearance.Name.aqua, .darkAqua] {
+                let bitmap = try render(canvas, size: CGSize(width: screen.width + 36, height: 120),
+                                        appearance: appearance)
+                try save(bitmap, name: appearance == .aqua ? "notch-menu-bar" : "notch-menu-bar-dark")
+            }
+        }
+    }
+
     func testAllStylesRenderWithClearCornersAndUnclippedShadows() throws {
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
             for style in ZoneTabStyle.allCases {
@@ -41,6 +96,41 @@ final class ZoneTabPrototypeRenderingTests: XCTestCase {
                     XCTAssertLessThan(shadow, 0.3, name)
                 }
             }
+        }
+    }
+
+    func testFlatReclaimedTabsRenderInsideOneRoundedPanel() throws {
+        let screen = CGRect(x: 0, y: 0, width: 900, height: 340)
+        let display = DisplaySnapshot.Display(id: 1, frame: screen, visibleFrame: screen, scale: 2,
+                                            menuBarAutoHides: true, menuBarHeight: 24)
+        let zone = Zone(id: .main, name: "Main", frame: .full, tabBorderWidth: 4)
+        let zoneFrame = LayoutEngine().zoneFrame(for: zone, in: display.placementFrame, spacing: 8)
+        var model = snapshot(style: .frame, edge: .top)
+        model.layout = ZoneTabLayout(zoneFrame: zoneFrame, edge: .top, borderWidth: try XCTUnwrap(zone.tabBorderWidth), topOf: display)
+        let parts = model.presentationParts()
+        XCTAssertEqual(parts.count, 1)
+        let combined = try XCTUnwrap(parts.first)
+        XCTAssertEqual(combined.backingSurface, screen.insetBy(dx: 8, dy: 8))
+        XCTAssertEqual(combined.layout.stripFrame.minY, screen.minY + 8)
+        XCTAssertEqual(combined.layout.windowFrame.minY, combined.layout.stripFrame.maxY)
+        XCTAssertEqual(combined.layout.windowFrame.minX, screen.minX + 8 + 4)
+        let panel = combined.panelFrame()
+        let view = ZoneTabStripView(snapshot: combined, focus: { _ in })
+        let bitmap = try render(view, size: panel.size, appearance: .aqua)
+        let scale = CGFloat(bitmap.pixelsWide) / panel.width
+        let strip = combined.layout.stripFrame.offsetBy(dx: -panel.minX, dy: -panel.minY)
+        let corner = try XCTUnwrap(bitmap.colorAt(x: 1, y: 1))
+        let center = try XCTUnwrap(bitmap.colorAt(x: Int(strip.midX * scale), y: Int(strip.midY * scale)))
+        XCTAssertLessThan(corner.alphaComponent, 0.01)
+        XCTAssertGreaterThan(center.alphaComponent, 0.99)
+        if exportsImages {
+            let preview = ZStack(alignment: .topLeading) {
+                Color(red: 0.12, green: 0.55, blue: 0.54)
+                view.offset(x: panel.minX, y: panel.minY)
+            }
+            .frame(width: screen.width, height: screen.height, alignment: .topLeading)
+            .clipped()
+            try save(render(preview, size: screen.size, appearance: .aqua), name: "flat-reclaimed")
         }
     }
 
