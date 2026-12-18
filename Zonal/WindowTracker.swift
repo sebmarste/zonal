@@ -63,6 +63,94 @@ struct AXObserverHealth {
     var lastRegistrationError: Int32?
 }
 
+/// One serial worker preserves the order of native callbacks across processes.
+/// The run loop retains the callback context until every source is detached.
+/// No AX observer callback ever borrows a pointer to a tracker.
+final class AXObserverWorker: @unchecked Sendable {
+    /// Retain the opaque AX references together until the main actor consumes
+    /// this exact notification. The worker does not access them after sending.
+    private struct Event: @unchecked Sendable {
+        let observer: AXObserver
+        let element: AXUIElement
+        let read: AXFocusRead?
+    }
+
+    private let lock = NSLock()
+    private var loop: CFRunLoop?
+    private var waiting: [DispatchWorkItem] = []
+    private let deliver: @MainActor @Sendable (AXObserver, String, AXUIElement, AXFocusRead?, TimeInterval) -> Void
+
+    init(deliver: @escaping @MainActor @Sendable (AXObserver, String, AXUIElement, AXFocusRead?, TimeInterval) -> Void) {
+        self.deliver = deliver
+        let thread = Thread { [self] in
+            let current = CFRunLoopGetCurrent()!
+            let port = NSMachPort()
+            RunLoop.current.add(port, forMode: .default)
+            lock.lock()
+            loop = current
+            let initial = waiting
+            waiting.removeAll()
+            for item in initial {
+                CFRunLoopPerformBlock(current, CFRunLoopMode.defaultMode.rawValue) { item.perform() }
+            }
+            lock.unlock()
+            // Even when stop was queued during startup, run the loop to
+            // execute its final block before releasing the callback context.
+            withExtendedLifetime(self) { CFRunLoopRun() }
+            port.invalidate()
+        }
+        thread.name = "Zonal AX notifications"
+        thread.qualityOfService = QualityOfService.userInitiated
+        thread.start()
+    }
+
+    func perform(_ item: DispatchWorkItem) {
+        lock.lock()
+        guard let loop else {
+            waiting.append(item)
+            lock.unlock()
+            return
+        }
+        lock.unlock()
+        CFRunLoopPerformBlock(loop, CFRunLoopMode.defaultMode.rawValue) { item.perform() }
+        CFRunLoopWakeUp(loop)
+    }
+
+    func setInstalled(_ installed: Bool, observer: AXObserver) {
+        perform(DispatchWorkItem {
+            let loop = CFRunLoopGetCurrent()
+            let source = AXObserverGetRunLoopSource(observer)
+            if installed { CFRunLoopAddSource(loop, source, .defaultMode) }
+            else { CFRunLoopRemoveSource(loop, source, .defaultMode) }
+        })
+    }
+
+    func stop() {
+        perform(DispatchWorkItem { CFRunLoopStop(CFRunLoopGetCurrent()) })
+    }
+
+    static let callback: AXObserverCallback = { observer, element, notification, refcon in
+        guard let refcon else { return }
+        let worker = Unmanaged<AXObserverWorker>.fromOpaque(refcon).takeUnretainedValue()
+        let started = ProcessInfo.processInfo.systemUptime
+        let name = notification as String
+        var focusRead: AXFocusRead?
+        if name == kAXFocusedWindowChangedNotification {
+            // Capture the exact native window before crossing to the main actor.
+            AXUIElementSetMessagingTimeout(element, WindowTracker.focusBoundaryTimeout)
+            var value: CFTypeRef?
+            let error = AXUIElementCopyAttributeValue(element, kAXFocusedWindowAttribute as CFString, &value)
+            // Some apps send the focused window itself rather than their AX application.
+            focusRead = error == .attributeUnsupported ? .window(element)
+                : AXFocusRead.classify(error: error, element: value)
+        }
+        let event = Event(observer: observer, element: element, read: focusRead)
+        ZonalPerformance.shared.record("observer.capture", duration: ProcessInfo.processInfo.systemUptime - started,
+                                       detail: event.read?.diagnosticOutcome ?? "window-event")
+        DispatchQueue.main.async { worker.deliver(event.observer, name, event.element, event.read, started) }
+    }
+}
+
 @MainActor
 final class WindowTracker {
     private static let logger = Logger(subsystem: "com.sebmarste.zonal", category: "WindowTracker")
@@ -71,6 +159,8 @@ final class WindowTracker {
     private let registry: WindowRegistry
     private var windowsByID: [LiveWindowID: ManagedWindow] = [:]
     private var observersByPID: [pid_t: AXObserver] = [:]
+    private var observerWorker: AXObserverWorker?
+    private var lastWorkspaceActivationAt: TimeInterval = 0
     private var observerRegistrationQueues: [pid_t: DispatchQueue] = [:]
     private var observedWindowElementsByPID: [pid_t: [AXUIElement]] = [:]
     private var workspaceObservers: [NSObjectProtocol] = []
@@ -85,15 +175,17 @@ final class WindowTracker {
     private var reconciliationGeneration: UUID?
     private var pendingReconciliationReset = false
     private var pendingReconciliationCompletions: [() -> Void] = []
-    private var needsFollowUpReconciliation = false
+    private var pendingReconciliationScope: WindowScanScope?
     private let rescanPolicy = WindowRescanPolicy()
     private let eventRefreshPolicy = WindowEventRefreshPolicy()
     private var pendingEventRefresh: DispatchWorkItem?
+    private var pendingEventScope: WindowScanScope?
     private var focusRecoveryWork: DispatchWorkItem?
     private var focusRecoveryGeneration: UUID?
     private let focusedWindowProvider: () -> ManagedWindow?
     private let usesInjectedFocusProvider: Bool
     private let frontmostProcessIdentifier: () -> pid_t?
+    private let runningProcessIdentifiers: () -> Set<pid_t>
     private(set) var observerHealthByPID: [pid_t: AXObserverHealth] = [:]
     private var lastReconciliationUptime: TimeInterval?
     private var reconciliationCount: UInt64 = 0
@@ -125,6 +217,7 @@ final class WindowTracker {
     private(set) var focusedWindowID: LiveWindowID?
     private(set) var isRunning = false
 
+    var needsFocusConfirmation: ((AXUIElement) -> Bool)?
     var onFocusChanged: ((ManagedWindow?) -> Void)?
     var onWindowsChanged: (([ManagedWindow]) -> Void)?
     var onSessionActivityChanged: ((Bool) -> Void)?
@@ -135,9 +228,13 @@ final class WindowTracker {
     var onActiveSpaceChanged: (() -> Void)?
 
     init(registry: WindowRegistry, focusedWindowProvider: (() -> ManagedWindow?)? = nil,
+         runningProcessIdentifiers: @escaping () -> Set<pid_t> = {
+             Set(NSWorkspace.shared.runningApplications.filter { !$0.isTerminated }.map(\.processIdentifier))
+         },
          frontmostProcessIdentifier: @escaping () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }) {
         self.registry = registry
         self.frontmostProcessIdentifier = frontmostProcessIdentifier
+        self.runningProcessIdentifiers = runningProcessIdentifiers
         self.focusedWindowProvider = focusedWindowProvider ?? { registry.focusedWindow() }
         self.usesInjectedFocusProvider = focusedWindowProvider != nil
     }
@@ -197,7 +294,7 @@ final class WindowTracker {
             "Session recovery: inactive=\(isSessionInactive) graceUntil=\(recoveryGraceUntil?.formatted(.iso8601) ?? "none")",
             "AX metadata timeout: 0.2 seconds; focus boundary timeout: 0.05 seconds; inventory deadline: 0.8 seconds",
             "AX observers: \(observersByPID.count) apps / \(observedWindowElementsByPID.values.reduce(0) { $0 + $1.count }) windows",
-            "Last scan: apps=\(scan.enumeratedApplicationCount)/\(scan.regularApplicationCount) AX=\(scan.enumeratedAXWindowCount) eligible=\(scan.eligibleAXWindowCount) current=\(scan.currentSpaceWindowCount) minimized=\(scan.minimizedWindowCount) historyRetained=\(scan.historyRetainedWindowCount) unresolvedSpace=\(scan.unresolvedSpaceWindowCount)",
+            "Last scan: scope=\(scan.scope == .all ? "all" : "targeted") apps=\(scan.enumeratedApplicationCount)/\(scan.regularApplicationCount) AX=\(scan.enumeratedAXWindowCount) eligible=\(scan.eligibleAXWindowCount) current=\(scan.currentSpaceWindowCount) minimized=\(scan.minimizedWindowCount) historyRetained=\(scan.historyRetainedWindowCount) unresolvedSpace=\(scan.unresolvedSpaceWindowCount)",
             "Native on-screen windows: \(scan.onScreenNativeWindowCount); AX rejections: \(scan.rejectionSummary.isEmpty ? "none" : scan.rejectionSummary)",
             "Last all-rejected scan: \(registry.lastAllRejectedScan.map { "\($0.date.formatted(.iso8601)) native=\($0.onScreenNativeWindowCount) AX=\($0.enumeratedAXWindowCount) reasons=\($0.rejectionSummary)" } ?? "none")",
             "Window ID resolution: direct=\(scan.directIDCount) heuristic=\(scan.heuristicIDCount) sessionOnly=\(scan.sessionOnlyIDCount)",
@@ -267,6 +364,7 @@ final class WindowTracker {
         pendingSessionResume = nil
         pendingEventRefresh?.cancel()
         pendingEventRefresh = nil
+        pendingEventScope = nil
         focusRecoveryWork?.cancel()
         focusRecoveryWork = nil
         focusRecoveryGeneration = nil
@@ -275,7 +373,7 @@ final class WindowTracker {
         onWindowObserverReady = nil
         reconciliationGeneration = nil
         pendingReconciliationCompletions.removeAll()
-        needsFollowUpReconciliation = false
+        pendingReconciliationScope = nil
         pendingReconciliationReset = false
         pendingRescanCompletions.removeAll()
         for observer in workspaceObservers {
@@ -290,15 +388,9 @@ final class WindowTracker {
             NSEvent.removeMonitor(globalMouseMonitor)
             self.globalMouseMonitor = nil
         }
-        for observer in observersByPID.values {
-            CFRunLoopRemoveSource(
-                CFRunLoopGetMain(),
-                AXObserverGetRunLoopSource(observer),
-                .commonModes
-            )
-        }
-        observersByPID.removeAll()
-        observedWindowElementsByPID.removeAll()
+        detachObservers()
+        observerWorker?.stop()
+        observerWorker = nil
         windowsByID.removeAll()
         retainedWindowIDs.removeAll()
         completeAbsenceCountByWindowID.removeAll()
@@ -372,10 +464,22 @@ final class WindowTracker {
     }
 
     private var applicationLifecycleRevision: UInt64 = 0
+    // Reconciliations are serialized. A single set records which owners changed
+    // since this scan started, without keeping revisions for exited processes.
+    private var changedDuringScan = Set<pid_t>()
 
-    func reconcile(resetSpaceMembership: Bool = false, completion: (() -> Void)? = nil) {
+    private func noteInventoryChange(_ window: ManagedWindow) {
+        if reconciliationGeneration != nil, let pid = window.identity.processIdentifier {
+            changedDuringScan.insert(pid)
+        }
+    }
+
+    func reconcile(resetSpaceMembership: Bool = false, scope requested: WindowScanScope = .all,
+                   completion: (() -> Void)? = nil) {
+        // Space changes, recovery and explicit barriers must cover every process.
+        let scope: WindowScanScope = resetSpaceMembership ? .all : requested
         if reconciliationGeneration != nil {
-            needsFollowUpReconciliation = true
+            pendingReconciliationScope = pendingReconciliationScope?.merged(with: scope) ?? scope
             pendingReconciliationReset = pendingReconciliationReset || resetSpaceMembership
             if let completion { pendingReconciliationCompletions.append(completion) }
             return
@@ -392,34 +496,43 @@ final class WindowTracker {
         let focusGeneration = focusNotificationGeneration
         let lifecycleRevision = applicationLifecycleRevision
         let scanEpoch = currentSpaceEpoch
-        let known = windows.filter { $0.spaceEpoch == scanEpoch }
-        registry.manageableWindows(knownCurrentSpaceWindows: known) { [weak self] scanned, scannedFocus in
+        changedDuringScan.removeAll(keepingCapacity: true)
+        registry.manageableWindows(knownWindows: windows, currentEpoch: scanEpoch, scope: scope,
+                                   changedOwners: { [weak self] in self?.changedDuringScan ?? [] }) { [weak self] scanned, scannedFocus in
             guard let self, self.reconciliationGeneration == generation else { return }
             if self.applicationLifecycleRevision == lifecycleRevision {
-                self.applyInventory(scanned, focusedElement: scannedFocus,
+                self.applyInventory(scanned, scope: scope, focusedElement: scannedFocus,
                                     focusSequence: focusSequence, focusGeneration: focusGeneration, scanEpoch: scanEpoch)
+                let stale = self.registry.lastScanDiagnostics.stalePIDs
+                if !stale.isEmpty {
+                    // A chatty owner must not indefinitely postpone restore barriers.
+                    self.refreshCurrentSpace(reason: "inventory-superseded", scope: .processes(stale))
+                }
             } else {
                 // Termination is authoritative even if an older AX scan finishes later.
-                self.needsFollowUpReconciliation = true
+                self.pendingReconciliationScope = self.pendingReconciliationScope?.merged(with: scope) ?? scope
             }
             let duration = ProcessInfo.processInfo.systemUptime - reconciliationStartedAt
+            let diagnostics = self.registry.lastScanDiagnostics
+            ZonalPerformance.shared.record(scope == .all ? "inventory.full" : "inventory.targeted", duration: duration,
+                detail: "owners=\(diagnostics.regularApplicationCount) completed=\(diagnostics.enumeratedApplicationCount)")
             self.reconciliationCount &+= 1
             self.lastReconciliationDuration = duration
             self.maximumReconciliationDuration = max(self.maximumReconciliationDuration, duration)
             self.lastReconciliationUptime = ProcessInfo.processInfo.systemUptime
             self.reconciliationGeneration = nil
-            if self.needsFollowUpReconciliation {
+            if let nextScope = self.pendingReconciliationScope {
                 let reset = self.pendingReconciliationReset
                 let completions = (completion.map { [$0] } ?? []) + self.pendingReconciliationCompletions
-                self.needsFollowUpReconciliation = false
+                self.pendingReconciliationScope = nil
                 self.pendingReconciliationReset = false
                 self.pendingReconciliationCompletions.removeAll()
-                self.reconcile(resetSpaceMembership: reset) { completions.forEach { $0() } }
+                self.reconcile(resetSpaceMembership: reset, scope: nextScope) { completions.forEach { $0() } }
             } else { completion?() }
         }
     }
 
-    private func applyInventory(_ scanned: [ManagedWindow], focusedElement: AXUIElement?,
+    private func applyInventory(_ scanned: [ManagedWindow], scope: WindowScanScope, focusedElement: AXUIElement?,
                                 focusSequence: UInt64, focusGeneration: UUID, scanEpoch: UInt64) {
         let previousFocusedWindowID = focusedWindowID
         let previousWindows = windows
@@ -433,6 +546,18 @@ final class WindowTracker {
                 registry.elementsMatch($0, rawWindow)
             }
             var window = mergedInventoryWindow(rawWindow, preservingLiveIdentityFrom: previous)
+            // Only full inventories resolve missing numbers against all sibling
+            // claims. Keep the session key used by assignments and gesture opt-outs.
+            if let previous, case .session = previous.id,
+               rawWindow.idResolutionSource == .direct ||
+                   (previous.identity.cgWindowID == nil && rawWindow.idResolutionSource == .publicHeuristic),
+               rawWindow.identity.processIdentifier == previous.identity.processIdentifier,
+               let number = rawWindow.identity.cgWindowID,
+               previous.identity.cgWindowID == nil || previous.identity.cgWindowID == number,
+               !hasIdentityCollision(rawWindow) {
+                window.identity.cgWindowID = number
+                window.idResolutionSource = rawWindow.idResolutionSource
+            }
             window.spaceEpoch = spaceEpochPolicy.resolvedEpoch(
                 isOnCurrentSpace: window.isOnCurrentSpace,
                 isMinimized: window.isMinimized,
@@ -443,23 +568,25 @@ final class WindowTracker {
             nextWindowsByID[window.id] = window
             completeAbsenceCountByWindowID[window.id] = 0
         }
-        var retainedWindowCount = 0
         var nextRetainedWindowIDs = Set<LiveWindowID>()
-        let runningPIDs = Set(NSWorkspace.shared.runningApplications
-            .filter { !$0.isTerminated }
-            .map(\.processIdentifier))
-        let failedBundles = Set(registry.lastScanDiagnostics.failedApplicationBundleIdentifiers)
+        let runningPIDs = runningProcessIdentifiers()
+        registry.acceptInventory(nextWindowsByID.values, scope: scope, running: runningPIDs)
         let isInRecoveryGrace = recoveryGraceUntil.map { $0 > Date() } == true
         for previous in previousWindows where nextWindowsByID[previous.id] == nil {
-            guard let pid = previous.identity.processIdentifier,
-                  runningPIDs.contains(pid) else {
+            // An omitted owner is not a missing window. Carry its exact state,
+            // including any in-progress absence count, without a rediscovery.
+            guard scope.includes(previous.identity.processIdentifier),
+                  !registry.lastScanDiagnostics.stalePIDs.contains(previous.identity.processIdentifier ?? 0) else {
+                nextWindowsByID[previous.id] = previous
+                if retainedWindowIDs.contains(previous.id) { nextRetainedWindowIDs.insert(previous.id) }
+                continue
+            }
+            guard let pid = previous.identity.processIdentifier, runningPIDs.contains(pid) else {
                 journalRemoval(previous, reason: "application-not-running")
                 completeAbsenceCountByWindowID.removeValue(forKey: previous.id)
                 continue
             }
-            let scanWasCompleteForOwner = !failedBundles.contains(
-                previous.identity.bundleIdentifier
-            )
+            let scanWasCompleteForOwner = registry.usesInjectedInventory || registry.lastScanDiagnostics.completePIDs.contains(pid)
             if scanWasCompleteForOwner && !isSessionInactive && !isInRecoveryGrace {
                 completeAbsenceCountByWindowID[previous.id, default: 0] += 1
             }
@@ -470,7 +597,6 @@ final class WindowTracker {
                 || !absencePolicy.shouldRemove(consecutiveCompleteAbsences: absenceCount) {
                 nextWindowsByID[previous.id] = previous
                 nextRetainedWindowIDs.insert(previous.id)
-                retainedWindowCount += 1
                 journal.append(
                     event: "window.retained",
                     processIdentifier: pid,
@@ -505,8 +631,9 @@ final class WindowTracker {
             hasConfirmedFocusAbsence = false
             windowsByID[canonical.id] = canonical
         }
-        installApplicationObservers(for: windows)
+        installApplicationObservers(for: windows, scope: scope)
         lastReconciliationAt = Date()
+        let retainedWindowCount = nextRetainedWindowIDs.count
         lastRetainedWindowCount = retainedWindowCount
         let scan = registry.lastScanDiagnostics
         if retainedWindowCount > 0
@@ -522,6 +649,7 @@ final class WindowTracker {
         let presentationChanged = previousWindows.contains { previous in
             guard let current = windowsByID[previous.id] else { return false }
             return previous.isMinimized != current.isMinimized
+                || previous.identity.cgWindowID != current.identity.cgWindowID
                 || previous.isFullScreen != current.isFullScreen || previous.title != current.title
         }
         if previousIDs != currentIDs
@@ -545,9 +673,10 @@ final class WindowTracker {
         }
     }
 
-    func refreshCurrentSpace(reason: String) {
+    func refreshCurrentSpace(reason: String, scope: WindowScanScope = .all) {
         guard isRunning else { return }
         eventRefreshRequestCount &+= 1
+        pendingEventScope = pendingEventScope?.merged(with: scope) ?? scope
         if pendingEventRefresh != nil {
             eventRefreshCoalescedCount &+= 1
             return
@@ -561,6 +690,8 @@ final class WindowTracker {
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.isRunning else { return }
             self.pendingEventRefresh = nil
+            let combined = self.pendingEventScope ?? .all
+            self.pendingEventScope = nil
             self.eventRefreshPerformedCount &+= 1
             self.journal.append(
                 event: "refresh.started",
@@ -568,7 +699,7 @@ final class WindowTracker {
                 observerGeneration: self.observerGeneration,
                 detail: "event-coalesced-\(reason)"
             )
-            self.reconcile { [weak self] in
+            self.reconcile(scope: combined) { [weak self] in
                 guard let self else { return }
                 self.journal.append(
                     event: "refresh.completed", spaceEpoch: self.currentSpaceEpoch,
@@ -636,6 +767,22 @@ final class WindowTracker {
         )
     }
 
+    func presentationID(for id: LiveWindowID) -> LiveWindowID {
+        windowsByID[id]?.presentationID ?? id
+    }
+
+    // A session-keyed replacement may now own the requested Quartz number.
+    // Check both indexes even when the registry omitted a retained window.
+    private func hasIdentityCollision(_ window: ManagedWindow) -> Bool {
+        if let occupied = windowsByID[window.id] {
+            return !registry.elementsMatch(occupied, window)
+        }
+        guard window.identity.cgWindowID != nil else { return false }
+        return windowsByID.values.contains {
+            $0.presentationID == window.presentationID && !registry.elementsMatch($0, window)
+        }
+    }
+
     func window(cgWindowID: UInt32) -> ManagedWindow? {
         windowsByID.values.first { $0.identity.cgWindowID == cgWindowID }
             ?? registry.window(cgWindowID: cgWindowID)
@@ -648,9 +795,10 @@ final class WindowTracker {
             NSWorkspace.didHideApplicationNotification,
             NSWorkspace.didUnhideApplicationNotification
         ] {
-            workspaceObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                Task { @MainActor in
-                    self?.rescan(reason: "workspace-\(name.rawValue)")
+            workspaceObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                let pid = (note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
+                MainActor.assumeIsolated {
+                    self?.refreshCurrentSpace(reason: "workspace-\(name.rawValue)", scope: .owner(pid))
                 }
             })
         }
@@ -666,28 +814,21 @@ final class WindowTracker {
                 let activatedPID = (notification.userInfo?[NSWorkspace.applicationUserInfoKey]
                     as? NSRunningApplication)?.processIdentifier
                 MainActor.assumeIsolated {
-                    guard let self, self.acceptsAXFocus(processIdentifier: activatedPID) else { return }
-                    let generation = UUID()
-                    self.focusNotificationGeneration = generation
-                    let focusRead = activatedPID.map { pid in
-                        let app = AXUIElementCreateApplication(pid)
-                        AXUIElementSetMessagingTimeout(app, Self.focusBoundaryTimeout)
-                        return AXFocusRead.read(application: app)
-                    } ?? .incomplete
+                    guard let self, self.isRunning, let activatedPID,
+                          let generation = self.beginAXFocus(processIdentifier: activatedPID) else { return }
+                    let started = ProcessInfo.processInfo.systemUptime
+                    self.lastWorkspaceActivationAt = started
+                    let focusRead = AXFocusRead.readFocusedWindow(timeout: Self.focusBoundaryTimeout,
+                                                                  processIdentifier: activatedPID)
+                    ZonalPerformance.shared.record("activation.capture", pid: activatedPID,
+                        duration: ProcessInfo.processInfo.systemUptime - started, detail: focusRead.diagnosticOutcome)
                     guard self.acceptsAXFocus(processIdentifier: activatedPID, generation: generation) else { return }
                     if case .none = focusRead { self.clearConfirmedFocus(origin: "workspace-activation-no-focus") }
-                    let captured = focusRead.element
-                    if let captured, let cached = self.registry.focusedWindow(element: captured) {
-                        self.observeFocusedWindow(cached, origin: "workspace-activation",
-                                                  recordEvenIfUnchanged: true, expectedProcessIdentifier: activatedPID)
-                    } else if let captured {
-                        self.registry.window(element: captured, replacePending: false) { [weak self] window in
-                            guard let self, self.acceptsAXFocus(processIdentifier: activatedPID, generation: generation) else { return }
-                            self.observeFocusedWindow(window, origin: "workspace-activation",
-                                                      recordEvenIfUnchanged: true, expectedProcessIdentifier: activatedPID)
-                        }
+                    if let captured = focusRead.element {
+                        self.acceptCapturedFocus(captured, pid: activatedPID, generation: generation,
+                                                 origin: "workspace-activation")
                     }
-                    self.refreshCurrentSpace(reason: "workspace-activation")
+                    self.refreshCurrentSpace(reason: "workspace-activation", scope: .owner(activatedPID))
                 }
             }
         )
@@ -695,11 +836,10 @@ final class WindowTracker {
             center.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] notification in
                 let pid = (notification.userInfo?[NSWorkspace.applicationUserInfoKey]
                     as? NSRunningApplication)?.processIdentifier
-                Task { @MainActor in
-                    if let pid {
-                        self?.handleApplicationTerminated(processIdentifier: pid)
-                    }
-                    self?.reconcile()
+                MainActor.assumeIsolated {
+                    guard let self, self.isRunning else { return }
+                    if let pid { self.handleApplicationTerminated(processIdentifier: pid) }
+                    else { self.reconcile() }
                 }
             }
         )
@@ -737,51 +877,49 @@ final class WindowTracker {
         }
     }
 
-    private func installApplicationObservers(for windows: [ManagedWindow]) {
-        guard !registry.usesInjectedInventory else { return }
+    deinit { observerWorker?.stop() }
+
+    private func detachObserver(pid: pid_t) {
+        if let observer = observersByPID.removeValue(forKey: pid) {
+            observerWorker?.setInstalled(false, observer: observer)
+        }
+        observerRegistrationQueues.removeValue(forKey: pid)
+        observedWindowElementsByPID.removeValue(forKey: pid)
+    }
+
+    private func detachObservers() {
+        for pid in Array(observersByPID.keys) { detachObserver(pid: pid) }
+    }
+
+    private func installApplicationObservers(for windows: [ManagedWindow], scope: WindowScanScope = .all) {
+        guard isRunning, !registry.usesInjectedInventory else { return }
         // Observe every regular application, including apps that currently have
         // no discoverable window. Otherwise a window created after the launch
         // notification (or an initially ambiguous window) is only found by the
         // recovery timer or after the user activates the app.
         let pids = Set(NSWorkspace.shared.runningApplications.compactMap { app -> pid_t? in
-            guard app.activationPolicy == .regular,
+            guard scope.includes(app.processIdentifier), app.activationPolicy == .regular,
                   app.processIdentifier > 0,
                   app.bundleIdentifier != Bundle.main.bundleIdentifier else {
                 return nil
             }
             return app.processIdentifier
         })
-        for stalePID in observersByPID.keys where !pids.contains(stalePID) {
-            if let observer = observersByPID.removeValue(forKey: stalePID) {
-                CFRunLoopRemoveSource(
-                    CFRunLoopGetMain(),
-                    AXObserverGetRunLoopSource(observer),
-                    .commonModes
-                )
-            }
-            observedWindowElementsByPID.removeValue(forKey: stalePID)
+        for stalePID in observersByPID.keys where scope.includes(stalePID) && !pids.contains(stalePID) {
+            detachObserver(pid: stalePID)
         }
 
+        if observerWorker == nil {
+            observerWorker = AXObserverWorker { [weak self] observer, name, element, read, started in
+                guard let self, self.isRunning else { return }
+                // NSWorkspace activation can overtake a worker blocked on a focus read.
+                guard read == nil || started >= self.lastWorkspaceActivationAt else { return }
+                self.receiveAXNotification(name: name, element: element, focusRead: read, sourceObserver: observer)
+            }
+        }
         for pid in pids where observersByPID[pid] == nil {
             var observer: AXObserver?
-            let result = AXObserverCreate(pid, { sourceObserver, element, notification, refcon in
-                guard let refcon else { return }
-                let tracker = Unmanaged<WindowTracker>.fromOpaque(refcon).takeUnretainedValue()
-                let name = notification as String
-                if name == (kAXFocusedWindowChangedNotification as String) {
-                    AXUIElementSetMessagingTimeout(element, WindowTracker.focusBoundaryTimeout)
-                    var value: CFTypeRef?
-                    let error = AXUIElementCopyAttributeValue(element, kAXFocusedWindowAttribute as CFString, &value)
-                    // Some apps send the focused window itself rather than their AX application.
-                    let read = error == .attributeUnsupported ? AXFocusRead.window(element)
-                        : AXFocusRead.classify(error: error, element: value as! AXUIElement?)
-                    MainActor.assumeIsolated {
-                        tracker.receiveAXNotification(name: name, element: element, focusRead: read, sourceObserver: sourceObserver)
-                    }
-                } else {
-                    MainActor.assumeIsolated { tracker.receiveAXNotification(name: name, element: element, sourceObserver: sourceObserver) }
-                }
-            }, &observer)
+            let result = AXObserverCreate(pid, AXObserverWorker.callback, &observer)
             guard result == .success, let observer else {
                 observerHealthByPID[pid, default: AXObserverHealth()].lastRegistrationError = result.rawValue
                 Self.logger.error("Failed to create AX observer for a process")
@@ -797,11 +935,7 @@ final class WindowTracker {
             }
             observersByPID[pid] = observer
             observedWindowElementsByPID[pid] = []
-            CFRunLoopAddSource(
-                CFRunLoopGetMain(),
-                AXObserverGetRunLoopSource(observer),
-                .commonModes
-            )
+            observerWorker?.setInstalled(true, observer: observer)
             registerNotifications(observer: observer, element: AXUIElementCreateApplication(pid), pid: pid,
                                   notifications: [kAXFocusedWindowChangedNotification, kAXWindowCreatedNotification],
                                   isApplication: true)
@@ -809,7 +943,7 @@ final class WindowTracker {
         }
 
         for window in windows {
-            guard let pid = window.identity.processIdentifier,
+            guard let pid = window.identity.processIdentifier, scope.includes(pid),
                   let observer = observersByPID[pid],
                   observedWindowElementsByPID[pid]?.contains(where: {
                       CFEqual($0, window.element)
@@ -821,7 +955,7 @@ final class WindowTracker {
                                   isApplication: false)
 
         }
-        for pid in Array(observedWindowElementsByPID.keys) {
+        for pid in Array(observedWindowElementsByPID.keys) where scope.includes(pid) {
             let currentElements = windows
                 .filter { $0.identity.processIdentifier == pid }
                 .map(\.element)
@@ -839,11 +973,12 @@ final class WindowTracker {
         observerRegistrationQueues[pid] = queue
         observerHealthByPID[pid, default: AXObserverHealth()].registrationRequests &+= 1
         let generation = observerGeneration
-        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        guard let observerWorker else { return }
+        let refcon = Unmanaged.passUnretained(observerWorker).toOpaque()
         Self.registerNotificationsOffMain(queue: queue, observer: observer, element: element,
                                           notifications: notifications, refcon: refcon) { [weak self] registered, failures in
             guard let self, self.observerGeneration == generation,
-                  self.observersByPID[pid].map({ CFEqual($0, observer) }) == true else { return }
+                  self.observersByPID[pid] === observer else { return }
             self.handleNotificationRegistrationResult(element: element, pid: pid, isApplication: isApplication,
                                                       registered: registered, failures: failures)
         }
@@ -869,10 +1004,7 @@ final class WindowTracker {
         // A wake-time registration error is not a destroy event. Retry from fresh inventory; never tombstone it.
         if failures.contains(where: { $0.1 == .cannotComplete || $0.1 == .invalidUIElement }) {
             if isApplication {
-                if let observer = self.observersByPID.removeValue(forKey: pid) {
-                    CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .commonModes)
-                }
-                self.observedWindowElementsByPID.removeValue(forKey: pid)
+                detachObserver(pid: pid)
             } else {
                 self.observedWindowElementsByPID[pid]?.removeAll { CFEqual($0, element) }
             }
@@ -918,30 +1050,28 @@ final class WindowTracker {
         AXUIElementGetPid(element, &pid)
         // Destroyed AX elements can no longer answer their PID; the retained source
         // remains authoritative for attribution and lifecycle validation.
-        if let sourceObserver,
-           let sourcePID = observersByPID.first(where: { CFEqual($0.value, sourceObserver) })?.key {
+        if let sourceObserver {
+            guard isRunning, let sourcePID = observersByPID.first(where: { $0.value === sourceObserver })?.key else { return }
             pid = sourcePID
         }
         lastAXEventAt = Date()
         lastAXEventName = name
         observerHealthByPID[pid, default: AXObserverHealth()].callbacks &+= 1
         observerHealthByPID[pid, default: AXObserverHealth()].lastCallbackAt = lastAXEventAt
-        if let sourceObserver {
-            guard isRunning, observersByPID[pid].map({ CFEqual($0, sourceObserver) }) == true else { return }
-        }
         if let focusRead {
             switch focusRead {
             case .window(let captured):
                 observerHealthByPID[pid, default: AXObserverHealth()].focusWindows &+= 1
-                handleAXEvent(name: name, element: captured)
+                handleAXEvent(name: name, element: captured, sourcePID: pid)
             case .none:
                 observerHealthByPID[pid, default: AXObserverHealth()].focusAbsences &+= 1
+                if acceptsAXFocus(processIdentifier: pid) { focusNotificationGeneration = UUID() }
                 observeFocusRead(focusRead, origin: "ax-notification-no-focus", processIdentifier: pid)
             case .incomplete:
                 observerHealthByPID[pid, default: AXObserverHealth()].incompleteFocusReads &+= 1
             }
         } else {
-            handleAXEvent(name: name, element: element)
+            handleAXEvent(name: name, element: element, sourcePID: pid)
         }
     }
 
@@ -959,42 +1089,55 @@ final class WindowTracker {
         return generation
     }
 
-    private func handleAXEvent(name: String, element: AXUIElement) {
-        let eventObserverGeneration = observerGeneration
-        if name == (kAXFocusedWindowChangedNotification as String) {
-            var capturedPID: pid_t = 0
-            AXUIElementGetPid(element, &capturedPID)
-            guard let generation = beginAXFocus(processIdentifier: capturedPID) else { return }
-            if let provisional = registry.focusedWindow(element: element)
-                ?? registry.provisionalFocusedWindow(element: element) {
-                let previousIDs = Set(windowsByID.keys)
-                var canonical = windows.first {
-                    registry.elementsMatch($0, provisional)
-                } ?? provisional
-                canonical.isOnCurrentSpace = true
-                canonical.spaceEpoch = currentSpaceEpoch
-                windowsByID[canonical.id] = canonical
-                focusedWindowID = canonical.id
-                hasConfirmedFocusAbsence = false
-                installApplicationObservers(for: windows)
-                if previousIDs != Set(windowsByID.keys) {
-                    onWindowsChanged?(windows)
+    private func acceptCapturedFocus(_ element: AXUIElement, pid: pid_t, generation: UUID, origin: String) {
+        let observer = observerGeneration
+        let publish: () -> Void = { [weak self] in
+            guard let self, self.observerGeneration == observer,
+                  self.acceptsAXFocus(processIdentifier: pid, generation: generation) else { return }
+            if let cached = self.registry.focusedWindow(element: element), cached.identity.processIdentifier == pid {
+                let known = self.windowsByID[cached.id] != nil
+                self.observeFocusedWindow(cached, origin: origin, recordEvenIfUnchanged: true,
+                                          expectedProcessIdentifier: pid)
+                if !known {
+                    self.installApplicationObservers(for: self.windows, scope: .owner(pid))
+                    self.onWindowsChanged?(self.windows)
                 }
-                recordFocus(canonical, origin: "ax-notification")
-                incrementalEventCount &+= 1
+                self.incrementalEventCount &+= 1
             } else {
-                incrementalFallbackCount &+= 1
-                registry.window(element: element, replacePending: false) { [weak self] window in
-                    guard let self, self.isRunning, self.observerGeneration == eventObserverGeneration,
-                          self.acceptsAXFocus(processIdentifier: capturedPID, generation: generation) else { return }
-                    if let window, window.identity.processIdentifier == capturedPID {
-                        self.upsertIncrementalWindow(window, event: name, confirmsCurrentSpace: true)
-                        self.observeFocusedWindow(window, origin: "ax-notification",
-                                                  recordEvenIfUnchanged: true, expectedProcessIdentifier: capturedPID)
+                self.incrementalFallbackCount &+= 1
+                self.registry.focusedWindowRead(element: element) { [weak self] window, _ in
+                    guard let self, self.isRunning, self.observerGeneration == observer,
+                          self.acceptsAXFocus(processIdentifier: pid, generation: generation) else { return }
+                    if let window, window.identity.processIdentifier == pid,
+                       self.upsertIncrementalWindow(window, event: origin, confirmsCurrentSpace: true) {
+                        self.observeFocusedWindow(window, origin: origin, recordEvenIfUnchanged: true,
+                                                  expectedProcessIdentifier: pid)
                     }
-                    self.refreshCurrentSpace(reason: "unknown-focus-element")
+                    self.refreshCurrentSpace(reason: "unknown-focus-element", scope: .owner(pid))
                 }
             }
+        }
+        guard needsFocusConfirmation?(element) == true else { publish(); return }
+        registry.focusedElementRead(processIdentifier: pid) { [weak self] read in
+            guard let self, self.observerGeneration == observer,
+                  self.acceptsAXFocus(processIdentifier: pid, generation: generation) else { return }
+            guard let actual = read.element, CFEqual(actual, element) else {
+                ZonalPerformance.shared.record("focus.unconfirmed", pid: pid, detail: read.diagnosticOutcome)
+                self.refreshCurrentSpace(reason: "focus-confirmation", scope: .owner(pid))
+                return
+            }
+            publish()
+        }
+    }
+
+    private func handleAXEvent(name: String, element: AXUIElement, sourcePID: pid_t) {
+        let eventObserverGeneration = observerGeneration
+        let source = observersByPID[sourcePID]
+        if name == (kAXFocusedWindowChangedNotification as String) {
+            var capturedPID: pid_t = 0
+            guard AXUIElementGetPid(element, &capturedPID) == .success, capturedPID == sourcePID,
+                  let generation = beginAXFocus(processIdentifier: capturedPID) else { return }
+            acceptCapturedFocus(element, pid: capturedPID, generation: generation, origin: "ax-notification")
         } else if name == (kAXMovedNotification as String)
             || name == (kAXResizedNotification as String) {
             if let window = windows.first(where: { CFEqual($0.element, element) }) {
@@ -1003,47 +1146,43 @@ final class WindowTracker {
         } else if name == (kAXUIElementDestroyedNotification as String) {
             handleWindowDestroyed(element: element)
             incrementalEventCount &+= 1
-        } else if name == (kAXWindowCreatedNotification as String) {
-            registry.window(element: element) { [weak self] window in
-                guard let self, self.isRunning, self.observerGeneration == eventObserverGeneration else { return }
-                if let window, self.registry.isOnScreen(window) {
-                    self.upsertIncrementalWindow(window, event: name, confirmsCurrentSpace: true)
-                } else {
-                    self.incrementalFallbackCount &+= 1
-                    self.refreshCurrentSpace(reason: "ax-\(name)")
-                }
-            }
-        } else if name == (kAXWindowMiniaturizedNotification as String)
+        } else if name == (kAXWindowCreatedNotification as String)
+            || name == (kAXWindowMiniaturizedNotification as String)
             || name == (kAXWindowDeminiaturizedNotification as String)
             || name == (kAXTitleChangedNotification as String) {
-            // The worker snapshot is authoritative for rapid minimize/title sequences.
-            registry.window(element: element) { [weak self] window in
-                guard let self, self.isRunning, self.observerGeneration == eventObserverGeneration else { return }
-                if var updated = window,
-                   let existing = self.windows.first(where: { CFEqual($0.element, element) }) {
-                    updated.isOnCurrentSpace = existing.isOnCurrentSpace
-                    updated.spaceEpoch = existing.spaceEpoch
-                    self.upsertIncrementalWindow(updated, event: name)
-                } else {
-                    self.incrementalFallbackCount &+= 1
-                    self.refreshCurrentSpace(reason: "ax-\(name)")
+            registry.readMetadata(element: element) { [weak self] raw in
+                guard let self, self.isRunning, self.observerGeneration == eventObserverGeneration,
+                      self.observersByPID[sourcePID] === source else { return }
+                if let raw {
+                    if name == kAXWindowCreatedNotification {
+                        if raw.directID != nil, let window = self.registry.managedWindow(snapshot: raw),
+                           window.identity.processIdentifier == sourcePID, window.isOnCurrentSpace,
+                           self.upsertIncrementalWindow(window, event: name, confirmsCurrentSpace: true) { return }
+                    } else if let existing = self.windowsByID.values.first(where: { CFEqual($0.element, element) }),
+                              existing.identity.processIdentifier == sourcePID,
+                              let updated = self.registry.updatingMetadata(of: existing, from: raw),
+                              self.upsertIncrementalWindow(updated, event: name) { return }
                 }
+                self.incrementalFallbackCount &+= 1
+                self.refreshCurrentSpace(reason: "ax-\(name)", scope: .owner(sourcePID))
             }
         }
     }
 
-    private func upsertIncrementalWindow(_ rawWindow: ManagedWindow, event: String, confirmsCurrentSpace: Bool = false) {
-        let previousIDs = Set(windowsByID.keys)
-        let previous = windows.first { registry.elementsMatch($0, rawWindow) }
+    func upsertIncrementalWindow(_ rawWindow: ManagedWindow, event: String, confirmsCurrentSpace: Bool = false) -> Bool {
+        let previous = windowsByID.values.first { registry.elementsMatch($0, rawWindow) }
         var window = mergedInventoryWindow(rawWindow, preservingLiveIdentityFrom: previous)
+        guard !hasIdentityCollision(window) else { return false }
         if confirmsCurrentSpace {
             window.isOnCurrentSpace = true
             window.spaceEpoch = currentSpaceEpoch
         }
         window.isProvisional = false
+        noteInventoryChange(window)
+        registry.noteIncrementalWindow(window)
         windowsByID[window.id] = window
         completeAbsenceCountByWindowID[window.id] = 0
-        installApplicationObservers(for: windows)
+        if previous == nil { installApplicationObservers(for: windows, scope: .owner(window.identity.processIdentifier)) }
         incrementalEventCount &+= 1
         journal.append(
             event: "window.incremental",
@@ -1055,10 +1194,9 @@ final class WindowTracker {
             observerGeneration: observerGeneration,
             detail: event
         )
-        if !previousIDs.contains(window.id) {
-            onWindowDiscovered?(window)
-        }
+        if previous == nil { onWindowDiscovered?(window) }
         onWindowsChanged?(windows)
+        return true
     }
 
     /// Bounded recovery for missed AX focus notifications, even within one app.
@@ -1119,7 +1257,7 @@ final class WindowTracker {
                             self.outlineExcludedElement = nil
                             guard let projected = self.observeFocusedWindow(window, origin: "outline-recovery", recordEvenIfUnchanged: false,
                                                                             expectedProcessIdentifier: requestedPID) else { return }
-                            self.installApplicationObservers(for: self.windows)
+                            self.installApplicationObservers(for: self.windows, scope: .owner(pid))
                             if !previouslyKnown { self.onWindowsChanged?(self.windows) }
                             completion(projected)
                         }
@@ -1213,6 +1351,13 @@ final class WindowTracker {
         var canonical = windows.first {
             registry.elementsMatch($0, observed)
         } ?? observed
+        if hasIdentityCollision(canonical) {
+            refreshCurrentSpace(reason: "focus-identity-collision", scope: .owner(canonical.identity.processIdentifier))
+            return nil
+        }
+        if windowsByID[canonical.id] == nil || !canonical.isOnCurrentSpace || canonical.spaceEpoch != currentSpaceEpoch {
+            noteInventoryChange(canonical)
+        }
         canonical.isOnCurrentSpace = true
         canonical.spaceEpoch = currentSpaceEpoch
         windowsByID[canonical.id] = canonical
@@ -1236,6 +1381,7 @@ final class WindowTracker {
             .map(\.id)
         for id in removedIDs {
             if let window = windowsByID[id] {
+                noteInventoryChange(window)
                 journalRemoval(window, reason: "ax-destroyed")
             }
             windowsByID.removeValue(forKey: id)
@@ -1306,14 +1452,7 @@ final class WindowTracker {
             retainedWindowIDs.remove(id)
             completeAbsenceCountByWindowID.removeValue(forKey: id)
         }
-        observedWindowElementsByPID.removeValue(forKey: processIdentifier)
-        if let observer = observersByPID.removeValue(forKey: processIdentifier) {
-            CFRunLoopRemoveSource(
-                CFRunLoopGetMain(),
-                AXObserverGetRunLoopSource(observer),
-                .commonModes
-            )
-        }
+        detachObserver(pid: processIdentifier)
         if lostFocus { clearConfirmedFocus(origin: "application-terminated") }
         // Publish before the next scan: that scan already starts with the removed
         // inventory and cannot rediscover this delta for workspace/tab consumers.
@@ -1328,14 +1467,6 @@ final class WindowTracker {
             spaceEpoch: currentSpaceEpoch,
             observerGeneration: observerGeneration
         )
-        for observer in observersByPID.values {
-            CFRunLoopRemoveSource(
-                CFRunLoopGetMain(),
-                AXObserverGetRunLoopSource(observer),
-                .commonModes
-            )
-        }
-        observersByPID.removeAll()
-        observedWindowElementsByPID.removeAll()
+        detachObservers()
     }
 }

@@ -140,6 +140,41 @@ final class WindowInteractionTests: XCTestCase {
         XCTAssertEqual(vertical[bottom]?.height, 0.4)
     }
 
+    func testTypedZoneResizeUndoRestoresAllChangedFramesAndRejectsStaleGeometry() throws {
+        let original = [
+            Zone(id: .left, name: "Left", frame: NormalizedFrame(x: 0, y: 0, width: 0.5, height: 1)),
+            Zone(id: .right, name: "Right", frame: NormalizedFrame(x: 0.5, y: 0, width: 0.5, height: 1)),
+            Zone(id: .main, name: "Main", frame: .full)
+        ]
+        let frames = ZoneDimension.width.frames(for: 60, zone: original[0], on: original)
+        var resized = original
+        resized[0].frame = try XCTUnwrap(frames[.left])
+        resized[1].frame = try XCTUnwrap(frames[.right])
+        XCTAssertEqual(resized[0].frame.width, 0.6)
+        XCTAssertEqual(resized[1].frame.x, 0.6)
+        XCTAssertEqual(resized[1].frame.width, 0.4)
+
+        XCTAssertNil(ZoneGeometryEdit(zoneID: .left, zones: resized, frames: frames))
+        let edit = try XCTUnwrap(ZoneGeometryEdit(zoneID: .left, zones: original, frames: frames))
+        resized[0].name = "Renamed"
+        XCTAssertEqual(edit.undoFrames(for: .left, in: resized), [.left: original[0].frame, .right: original[1].frame])
+        XCTAssertNil(edit.undoFrames(for: .right, in: resized))
+        XCTAssertNil(edit.undoFrames(for: .left, in: [resized[0], resized[2]]))
+        resized[1].frame.height = 0.8
+        XCTAssertNil(edit.undoFrames(for: .left, in: resized))
+    }
+
+    func testGeometryEditorAllowsExactEdgesAndSafelyNudgesExtremeDrafts() {
+        let zone = Zone(id: .main, name: "Main", frame: NormalizedFrame(x: 0.55, y: 0.34, width: 0.2, height: 0.2))
+        let neighbor = Zone(id: .right, name: "Right", frame: NormalizedFrame(x: 0.75, y: 0.34, width: 0.15, height: 0.2))
+        let width = ZoneDimension.width.allowedRange(for: zone, on: [zone])
+        XCTAssertEqual(width, 5...45)
+        XCTAssertEqual(ZoneDimension.height.allowedRange(for: zone, on: [zone]), 5...66)
+        XCTAssertEqual(ZoneDimension.width.allowedRange(for: zone, on: [zone, neighbor]), 5...30)
+        XCTAssertEqual(ZoneDimension.nudged(String(Int.max), fallback: 20, by: 1, in: width), 45)
+        XCTAssertEqual(ZoneDimension.nudged(String(Int.min), fallback: 20, by: -1, in: width), 5)
+    }
+
     func testWindowDragClassifierUsesPointerLocationOnlyForResizeEdges() {
         let classifier = WindowDragGestureClassifier()
         let bounds = CGRect(x: 100, y: 100, width: 700, height: 500)

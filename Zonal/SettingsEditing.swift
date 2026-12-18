@@ -334,6 +334,9 @@ extension SettingsView {
         guard zoneCatalog.count > 1 else { return }
         for profileIndex in configuration.profiles.indices {
             configuration.profiles[profileIndex].zones.removeAll { $0.id == zoneID }
+            if configuration.profiles[profileIndex].tabAppearance?.statusZoneID == zoneID {
+                configuration.profiles[profileIndex].tabAppearance?.statusZoneID = nil
+            }
             if configuration.profiles[profileIndex].mainZoneID == zoneID {
                 configuration.profiles[profileIndex].mainZoneID = configuration.profiles[profileIndex].zones.first?.id ?? .main
             }
@@ -406,14 +409,6 @@ extension SettingsView {
     func moveProfiles(from source: IndexSet, to destination: Int) {
         configuration.profiles.move(fromOffsets: source, toOffset: destination)
         persist()
-    }
-
-    func moveProfile(_ movingProfileID: String, before targetProfileID: String) {
-        guard movingProfileID != targetProfileID,
-              let sourceIndex = configuration.profiles.firstIndex(where: { $0.id == movingProfileID }),
-              let targetIndex = configuration.profiles.firstIndex(where: { $0.id == targetProfileID }) else { return }
-        let destination = sourceIndex < targetIndex ? targetIndex + 1 : targetIndex
-        moveProfiles(from: IndexSet(integer: sourceIndex), to: destination)
     }
 
     func moveZones(from source: IndexSet, to destination: Int) {

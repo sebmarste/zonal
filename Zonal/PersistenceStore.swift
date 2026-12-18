@@ -116,8 +116,8 @@ final class PersistenceStore {
         }
         guard fileManager.fileExists(atPath: configURL.path) else { return .default }
         do {
-            let configuration: ZonalConfiguration = try read(configURL, version: 5)
-            try PersistenceValidation.configuration(configuration)
+            var configuration = try readConfiguration()
+            configuration.adoptProfileNativeMenuItems()
             cachedConfiguration = configuration
             return configuration
         } catch {
@@ -129,7 +129,7 @@ final class PersistenceStore {
     @discardableResult
     func saveConfiguration(_ configuration: ZonalConfiguration) -> Bool {
         do { try PersistenceValidation.configuration(configuration) }
-        catch { configurationSaveError = "Settings contain invalid or duplicate identifiers."; return false }
+        catch { configurationSaveError = "Settings contain invalid values or duplicate identifiers."; return false }
         guard write(configuration, to: configURL, label: "configuration") else {
             configurationSaveError = readOnlyReason ?? "Settings could not be saved. Check that Zonal’s support folder is writable, then retry."
             return false
@@ -373,6 +373,12 @@ final class PersistenceStore {
     private struct Version: Decodable { var schemaVersion: Int }
     private enum ReadError: Error { case unsupportedVersion }
 
+    private func readConfiguration() throws -> ZonalConfiguration {
+        let configuration: ZonalConfiguration = try read(configURL, version: 5)
+        try PersistenceValidation.configuration(configuration)
+        return configuration
+    }
+
     private func read<Value: Decodable>(_ url: URL, version: Int) throws -> Value {
         let data = try Data(contentsOf: url)
         guard try decoder.decode(Version.self, from: data).schemaVersion == version else {
@@ -390,13 +396,20 @@ final class PersistenceStore {
     private func canWrite(_ url: URL) -> Bool {
         guard readOnlyReason == nil else { return false }
         guard fileManager.fileExists(atPath: url.path) else { return true }
-        let expected = url == configURL ? 5 : url == workspaceURL ? 3 : url == restoreHistoryURL ? 2 : 1
         do {
-            let _: Version = try read(url, version: expected)
+            if url == configURL {
+                // Another writer may have replaced the file since the cached load.
+                _ = try readConfiguration()
+            } else {
+                let expected = url == workspaceURL ? 3 : url == restoreHistoryURL ? 2 : 1
+                let _: Version = try read(url, version: expected)
+            }
             return true
         } catch {
             // Ordinary filesystem errors remain retryable; malformed or unsupported data does not.
-            if error is DecodingError || error is ReadError { blockWrites(for: url, error: error) }
+            if error is DecodingError || error is ReadError || error is PersistenceValidation.Invalid {
+                blockWrites(for: url, error: error)
+            }
             return false
         }
     }
@@ -444,6 +457,8 @@ struct ConfigurationRuntimePolicy {
         var appearance = configuration.tabAppearance(for: profile)
         appearance.showsClock = false
         appearance.systemControls = nil
+        appearance.statusZoneID = nil
+        appearance.nativeMenuItems = nil
         runtime.tabAppearance = appearance
         runtime.name = ""
         for index in runtime.zones.indices { runtime.zones[index].name = "" }
@@ -490,22 +505,37 @@ enum PersistenceValidation {
               frame.width > 0, frame.height > 0 else { throw Invalid.geometry }
     }
 
+    private static func menuIdentifiers(_ ids: [String]) throws {
+        guard ids.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+            throw Invalid.identifiers
+        }
+        try unique(ids)
+    }
+
     static func configuration(_ value: ZonalConfiguration) throws {
         guard value.schemaVersion == 5 else { throw Invalid.version }
         guard !value.profiles.isEmpty else { throw Invalid.identifiers }
         try unique(value.profiles.map(\.id))
         try unique(value.hotkeys.map(\.id))
+        try menuIdentifiers(value.nativeMenuItemPreferences?.map(\.id) ?? [])
         for profile in value.profiles {
             guard profile.zoneSpacing.isFinite, DisplayProfile.zoneSpacingRange.contains(profile.zoneSpacing) else { throw Invalid.references }
-            guard ZoneTabMetrics.borderWidthRange.contains(profile.zoneAppearance.tabBorderWidth),
-                  (8...160).contains(profile.zoneAppearance.peekWidth) else { throw Invalid.references }
+            guard profile.zoneAppearance.hasValidDimensions else { throw Invalid.geometry }
             guard !profile.id.isEmpty, !profile.zones.isEmpty else { throw Invalid.identifiers }
             try unique(profile.zones.map(\.id))
             try unique(profile.displayRoles.map(\.id))
             try unique(profile.setupBindings.map(\.id))
             guard profile.zones.contains(where: { $0.id == profile.mainZoneID }) else { throw Invalid.references }
+            if let status = profile.tabAppearance?.statusZoneID, !profile.zones.contains(where: { $0.id == status }) {
+                throw Invalid.references
+            }
+            if let menu = profile.tabAppearance?.nativeMenuItems {
+                try menuIdentifiers(menu.preferences.map(\.id))
+                try menuIdentifiers(menu.nativeMenuBundleIDs ?? [])
+            }
             for zone in profile.zones {
                 guard !zone.id.rawValue.isEmpty else { throw Invalid.identifiers }
+                guard profile.appearance(for: zone).hasValidDimensions else { throw Invalid.geometry }
                 try frame(zone.frame)
             }
             for binding in profile.setupBindings { try unique(binding.displays.map(\.persistentID)) }

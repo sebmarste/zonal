@@ -51,12 +51,15 @@ final class PersistenceStoreTests: XCTestCase {
 
 
     func testInvalidAndUnsupportedConfigurationIsPreservedAndBlocksAllWrites() throws {
-        for problem in ["duplicate-profile", "duplicate-zone", "duplicate-role", "future", "old", "truncated"] {
+        for problem in ["duplicate-profile", "duplicate-zone", "duplicate-role", "future", "old", "truncated",
+                        "status-zone", "duplicate-menu-item", "empty-menu-item", "duplicate-menu-app",
+                        "border-override", "peek-override", "border-default", "peek-default"] {
             let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: directory) }
             let store = PersistenceStore(supportDirectory: directory)
             store.bootstrap()
             var config = store.loadConfiguration()
+            config.profiles[0].tabAppearance = config.tabAppearance(for: config.profiles[0])
             switch problem {
             case "duplicate-profile": config.profiles.append(config.profiles[0])
             case "duplicate-zone": config.profiles[0].zones.append(config.profiles[0].zones[0])
@@ -65,7 +68,24 @@ final class PersistenceStoreTests: XCTestCase {
                 config.profiles[0].displayRoles = roles + roles
             case "future": config.schemaVersion = 999
             case "old": config.schemaVersion = 4
+            case "status-zone": config.profiles[0].tabAppearance?.statusZoneID = "missing"
+            case "duplicate-menu-item":
+                config.profiles[0].tabAppearance?.nativeMenuItems = .init(preferences: [
+                    .init(id: "app|org.example"), .init(id: "app|org.example", isVisible: false)
+                ])
+            case "empty-menu-item":
+                config.profiles[0].tabAppearance?.nativeMenuItems = .init(preferences: [.init(id: " ")])
+            case "duplicate-menu-app":
+                config.profiles[0].tabAppearance?.nativeMenuItems = .init(nativeMenuBundleIDs: ["org.example", "org.example"])
+            case "border-override": config.profiles[0].zones[0].tabBorderWidth = 25
+            case "peek-override": config.profiles[0].zones[0].peekWidth = 7
+            case "border-default": config.profiles[0].zoneAppearance.tabBorderWidth = -1
+            case "peek-default": config.profiles[0].zoneAppearance.peekWidth = 161
             default: break
+            }
+            if problem != "truncated" {
+                XCTAssertFalse(store.saveConfiguration(config), problem)
+                XCTAssertEqual(store.loadConfiguration(forceReload: true), .default, problem)
             }
             let bytes = problem == "truncated" ? Data("{".utf8) : try JSONEncoder().encode(config)
             try bytes.write(to: store.configURL)
@@ -79,6 +99,80 @@ final class PersistenceStoreTests: XCTestCase {
             XCTAssertEqual(try Data(contentsOf: store.configURL), bytes, problem)
             XCTAssertEqual(try Data(contentsOf: store.workspaceURL), workspace, problem)
         }
+    }
+
+    func testInvalidStoredInheritanceOrGlobalPreferencesBlockWritesWithoutChangingFile() throws {
+        let valid = try JSONEncoder().encode(ZonalConfiguration.default)
+        for problem in ["missing-value", "null-value", "duplicate-marker", "conflicting-width",
+                        "conflicting-presentation", "null-markers", "missing-defaults", "duplicate-global"] {
+            var json = try XCTUnwrap(JSONSerialization.jsonObject(with: valid) as? [String: Any])
+            var profiles = try XCTUnwrap(json["profiles"] as? [[String: Any]])
+            var zones = try XCTUnwrap(profiles[0]["zones"] as? [[String: Any]])
+            switch problem {
+            case "missing-value":
+                zones[0].removeValue(forKey: "inheritedAppearance")
+                zones[0].removeValue(forKey: "peekDirection")
+            case "null-value": zones[0]["peekWidth"] = NSNull()
+            case "duplicate-marker": zones[0]["inheritedAppearance"] = ["peekWidth", "peekWidth"]
+            case "conflicting-width": zones[0]["tabBorderWidth"] = 9
+            case "conflicting-presentation": zones[0]["windowPresentation"] = "tabs"
+            case "null-markers": zones[0]["inheritedAppearance"] = NSNull()
+            case "missing-defaults": profiles[0].removeValue(forKey: "zoneAppearance")
+            case "duplicate-global":
+                json["nativeMenuItemPreferences"] = Array(repeating: ["id": "item", "isVisible": true], count: 2)
+            default: XCTFail(problem)
+            }
+            profiles[0]["zones"] = zones
+            json["profiles"] = profiles
+            let bytes = try JSONSerialization.data(withJSONObject: json)
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let store = PersistenceStore(supportDirectory: directory)
+            try bytes.write(to: store.configURL)
+            store.bootstrap()
+            XCTAssertNotNil(store.readOnlyReason, problem)
+            XCTAssertFalse(store.saveConfiguration(.default), problem)
+            XCTAssertEqual(try Data(contentsOf: store.configURL), bytes, problem)
+        }
+    }
+
+    func testProfileLocalReferencesAndMixedAppearanceRoundTrip() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = PersistenceStore(supportDirectory: directory)
+        store.bootstrap()
+        var config = store.loadConfiguration()
+        var profile = config.profiles[0]
+        profile.zoneAppearance = .init(presentation: .tabShelf, tabBorderWidth: 24, peekWidth: 8)
+        profile.zones.append(Zone(id: .left, name: "Left", frame: .full, peekWidth: 160, tabBorderWidth: 0))
+        profile.tabAppearance = config.tabAppearance(for: profile)
+        profile.tabAppearance?.statusZoneID = .left
+        profile.tabAppearance?.nativeMenuItems = .init(preferences: [.init(id: "app|org.example")])
+        config.profiles[0] = profile
+        profile.id = "second"
+        profile.zones.removeLast()
+        profile.tabAppearance?.statusZoneID = nil
+        config.profiles.append(profile)
+        XCTAssertTrue(store.saveConfiguration(config))
+        XCTAssertEqual(store.loadConfiguration(forceReload: true), config)
+        XCTAssertNil(store.readOnlyReason)
+    }
+
+    func testInvalidProfileWrittenAfterLoadCannotBeOverwrittenByCachedSettings() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = PersistenceStore(supportDirectory: directory)
+        store.bootstrap()
+        let cached = store.loadConfiguration()
+        var invalid = cached
+        invalid.profiles[0].zones[0].peekWidth = 0
+        let bytes = try JSONEncoder().encode(invalid)
+        try bytes.write(to: store.configURL)
+        XCTAssertFalse(store.saveConfiguration(cached))
+        XCTAssertNotNil(store.readOnlyReason)
+        XCTAssertFalse(store.updateWorkspace { $0.assignments = [] })
+        XCTAssertEqual(try Data(contentsOf: store.configURL), bytes)
     }
 
     func testDuplicateAssignmentsAreRejectedBeforeRuntimeProjection() throws {

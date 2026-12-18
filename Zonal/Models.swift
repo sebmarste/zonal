@@ -174,7 +174,7 @@ enum ZonePeekDirection: String, Codable, CaseIterable, Identifiable {
     var title: String { rawValue.capitalized }
 }
 
-struct Zone: Codable, Equatable, Identifiable {
+struct Zone: Codable, DecodableWithConfiguration, Equatable, Identifiable {
     var id: ZoneID
     var name: String
     var frame: NormalizedFrame
@@ -224,7 +224,7 @@ struct Zone: Codable, Equatable, Identifiable {
         case inheritedAppearance
     }
 
-    init(from decoder: Decoder) throws {
+    private init(storedIn decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(ZoneID.self, forKey: .id)
         name = try container.decode(String.self, forKey: .name)
@@ -232,13 +232,40 @@ struct Zone: Codable, Equatable, Identifiable {
         displayRoleID = try container.decodeIfPresent(DisplayRoleID.self, forKey: .displayRoleID)
         windowPresentation = try container.decodeIfPresent(ZoneWindowPresentation.self, forKey: .windowPresentation)
         peekWidth = try container.decodeIfPresent(Double.self, forKey: .peekWidth)
-            .map { min(160, max(8, $0)) }
         peekDirection = try container.decodeIfPresent(ZonePeekDirection.self, forKey: .peekDirection)
         tabStyle = try container.decode(ZoneTabStyle.self, forKey: .tabStyle)
         tabBorderWidth = try container.decodeIfPresent(Double.self, forKey: .tabBorderWidth)
-            .map(ZoneTabMetrics.clampedBorderWidth)
+    }
+
+    init(from decoder: Decoder) throws {
+        try self.init(storedIn: decoder)
+        peekWidth = peekWidth.map { min(160, max(8, $0)) }
+        tabBorderWidth = tabBorderWidth.map(ZoneTabMetrics.clampedBorderWidth)
+    }
+
+    // A profile stores every resolved value. Validate those values before
+    // applying inheritance so a missing or contradictory override cannot vanish.
+    init(from decoder: Decoder, configuration defaults: ProfileZoneAppearance?) throws {
+        try self.init(storedIn: decoder)
+        guard windowPresentation != nil, tabBorderWidth != nil, peekWidth != nil, peekDirection != nil else {
+            throw DecodingError.dataCorrupted(.init(codingPath: decoder.codingPath,
+                debugDescription: "A saved zone must include all resolved appearance settings."))
+        }
         let inheritance = try decoder.container(keyedBy: InheritanceKey.self)
-        for field in try inheritance.decodeIfPresent([InheritedField].self, forKey: .inheritedAppearance) ?? [] {
+        guard inheritance.contains(.inheritedAppearance) else { return }
+        let fields = try inheritance.decode([InheritedField].self, forKey: .inheritedAppearance)
+        guard let defaults, Set(fields).count == fields.count, fields.allSatisfy({ field in
+            switch field {
+            case .presentation: ZonePresentationOption(zone: self) == defaults.presentation
+            case .tabBorderWidth: tabBorderWidth == defaults.tabBorderWidth
+            case .peekWidth: peekWidth == defaults.peekWidth
+            case .peekDirection: peekDirection == defaults.peekDirection
+            }
+        }) else {
+            throw DecodingError.dataCorruptedError(forKey: .inheritedAppearance, in: inheritance,
+                debugDescription: "Each inherited setting must be unique and match its profile default.")
+        }
+        for field in fields {
             switch field {
             case .presentation: useProfilePresentation()
             case .tabBorderWidth: tabBorderWidth = nil
@@ -334,12 +361,27 @@ struct DisplaySetupBinding: Codable, Equatable, Identifiable {
     }
 }
 
+struct ProfileNativeMenuItems: Codable, Equatable {
+    var isEnabled = false
+    var matchesNativeColors = false
+    var preferences: [NativeMenuItemPreference] = []
+    // Per application, independent of status item labels and changing AX slots.
+    var nativeMenuBundleIDs: [String]? = nil
+}
+
 struct ProfileTabAppearance: Codable, Equatable {
     var edge: ZoneTabEdge
     var showsNames: Bool
     var overlappingTabs: OverlappingZoneTabs
     var showsClock: Bool
     var systemControls: SystemControlSettings? = nil
+    var statusZoneID: ZoneID? = nil
+    var nativeMenuItems: ProfileNativeMenuItems? = nil
+
+    func statusZone(in profile: DisplayProfile) -> ZoneID {
+        if let statusZoneID, profile.zones.contains(where: { $0.id == statusZoneID }) { return statusZoneID }
+        return profile.mainZoneID
+    }
 }
 
 struct ProfileZoneAppearance: Codable, Equatable {
@@ -347,6 +389,10 @@ struct ProfileZoneAppearance: Codable, Equatable {
     var tabBorderWidth = ZoneTabMetrics.defaultBorderWidth
     var peekWidth: Double = 48
     var peekDirection: ZonePeekDirection = .left
+
+    var hasValidDimensions: Bool {
+        ZoneTabMetrics.borderWidthRange.contains(tabBorderWidth) && (8...160).contains(peekWidth)
+    }
 }
 
 enum NativeMenuBarPreference: String, Codable, CaseIterable, Identifiable {
@@ -420,22 +466,14 @@ struct DisplayProfile: Codable, Equatable, Identifiable {
         mainZoneID = try values.decode(ZoneID.self, forKey: .mainZoneID)
         setupBindings = try values.decode([DisplaySetupBinding].self, forKey: .setupBindings)
         displayRoles = try values.decode([DisplayRole].self, forKey: .displayRoles)
-        zones = try values.decode([Zone].self, forKey: .zones)
+        let defaults = values.contains(.zoneAppearance)
+            ? try values.decode(ProfileZoneAppearance.self, forKey: .zoneAppearance) : nil
+        zones = try values.decode([Zone].self, forKey: .zones, configuration: defaults)
         tabAppearance = try values.decodeIfPresent(ProfileTabAppearance.self, forKey: .tabAppearance)
         nativeMenuBarPreference = try values.decodeIfPresent(NativeMenuBarPreference.self, forKey: .nativeMenuBarPreference)
         zoneSpacing = try values.decodeIfPresent(Double.self, forKey: .zoneSpacing) ?? 0
-        if values.contains(.zoneAppearance) {
-            zoneAppearance = try values.decode(ProfileZoneAppearance.self, forKey: .zoneAppearance)
-        } else {
-            zoneAppearance = ProfileZoneAppearance()
-            guard zones.allSatisfy({
-                $0.windowPresentation != nil && $0.tabBorderWidth != nil && $0.peekWidth != nil && $0.peekDirection != nil
-            }) else {
-                throw DecodingError.dataCorruptedError(forKey: .zones, in: values,
-                    debugDescription: "A profile without zone defaults must include each zone’s appearance settings.")
-            }
-            inheritCommonZoneAppearance()
-        }
+        zoneAppearance = defaults ?? ProfileZoneAppearance()
+        if defaults == nil { inheritCommonZoneAppearance() }
     }
 
     func appearance(for zone: Zone) -> ProfileZoneAppearance {
@@ -630,6 +668,10 @@ enum OverlappingZoneTabs: String, Codable, CaseIterable, Identifiable {
 struct ZonalConfiguration: Codable, Equatable {
     // An absent setting in the current format retains the original shortcut presentation.
     var overlappingZoneTabs: OverlappingZoneTabs?
+    // Read the previous global values from schema 5 files.
+    private var nativeMenuMirroringEnabled: Bool?
+    private var nativeMenuPaletteEnabled: Bool?
+    private(set) var nativeMenuItemPreferences: [NativeMenuItemPreference]?
 
     var tabEdge: ZoneTabEdge = .top
     var tabShowsNames = true
@@ -1272,6 +1314,13 @@ struct ManagedWindow: Identifiable {
     var observedFrame: CGRect? = nil
     var isFullScreen: Bool = false
 
+    // A window can acquire a verified Quartz number after first being tracked
+    // by AX session. Keep its original key for gestures, placements and restore.
+    var presentationID: LiveWindowID {
+        guard let pid = identity.processIdentifier, let number = identity.cgWindowID else { return id }
+        return .quartz(processIdentifier: pid, windowNumber: number)
+    }
+
     var fingerprint: PersistentWindowFingerprint {
         identity.fingerprint
     }
@@ -1899,5 +1948,20 @@ extension ZonalConfiguration {
     func tabAppearance(for profile: DisplayProfile) -> ProfileTabAppearance {
         profile.tabAppearance ?? ProfileTabAppearance(edge: tabEdge, showsNames: tabShowsNames,
             overlappingTabs: overlappingZoneTabs ?? .zoneShortcuts, showsClock: behavior.showMainStackClock)
+    }
+
+    mutating func adoptProfileNativeMenuItems() {
+        guard nativeMenuMirroringEnabled != nil || nativeMenuPaletteEnabled != nil || nativeMenuItemPreferences != nil else { return }
+        let previous = ProfileNativeMenuItems(isEnabled: nativeMenuMirroringEnabled ?? false,
+            matchesNativeColors: nativeMenuPaletteEnabled ?? false, preferences: nativeMenuItemPreferences ?? [])
+        for index in profiles.indices {
+            var appearance = tabAppearance(for: profiles[index])
+            guard appearance.nativeMenuItems == nil else { continue }
+            appearance.nativeMenuItems = previous
+            profiles[index].tabAppearance = appearance
+        }
+        nativeMenuMirroringEnabled = nil
+        nativeMenuPaletteEnabled = nil
+        nativeMenuItemPreferences = nil
     }
 }

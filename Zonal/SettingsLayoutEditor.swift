@@ -4,137 +4,265 @@ import SwiftUI
 struct ProfileLayoutEditor: View {
     @Binding var profile: DisplayProfile
     @Binding var selectedZoneID: ZoneID?
+    var revealDisplay: (DisplayRoleID) -> Void
     var commit: () -> Void
 
     @State private var dragStartFrames: [ZoneID: NormalizedFrame] = [:]
     @State private var resizeStartLayouts: [ZoneID: [ZoneID: NormalizedFrame]] = [:]
     @State private var snapGuides: [ZoneSnapGuide] = []
+    @State private var draftFrames: [ZoneID: NormalizedFrame] = [:]
+    @State private var lastGeometryEdit: ZoneGeometryEdit?
+    @State private var invalidDimension: ZoneDimension?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            Text("Zone layout").font(.headline)
-                .accessibilityAddTraits(.isHeader)
+        VStack(alignment: .leading, spacing: 10) {
             if profile.displayRoles.isEmpty {
-                displayCanvas(roleID: .workspace, descriptor: nil)
+                displaySection(roleID: .workspace, descriptor: nil, name: "Display")
             } else {
                 ForEach(profile.displayRoles) { role in
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text(role.name).font(.subheadline.weight(.semibold))
-                        displayCanvas(roleID: role.id, descriptor: role.descriptor)
-                    }
+                    displaySection(roleID: role.id, descriptor: role.descriptor, name: role.name)
                 }
             }
-            if let selectedZone {
+            if let selectedZone, !profile.displayRoles.isEmpty,
+               !profile.displayRoles.contains(where: { $0.id == displayRole(for: selectedZone) }) {
                 Divider()
                 zoneSettings(selectedZone)
             }
         }
-        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onChange(of: selectedZoneID) { _, _ in invalidDimension = nil }
         .onAppear {
             if selectedZone == nil { selectedZoneID = profile.mainZoneID }
         }
     }
 
+    private func displaySection(roleID: DisplayRoleID, descriptor: DisplayDescriptor?, name: String) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label(name, systemImage: "display")
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                if let descriptor {
+                    Text("\(descriptor.width) × \(descriptor.height)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
+            displayCanvas(roleID: roleID, descriptor: descriptor)
+            if let selectedZone, displayRole(for: selectedZone) == roleID {
+                let frame = zoneWithDraftFrame(selectedZone).frame
+                ZoneGeometryDock(center: frame.x + frame.width / 2) {
+                    geometrySettings(selectedZone)
+                }
+                if let invalidDimension {
+                    let range = invalidDimension.allowedRange(for: selectedZone, on: zones(on: roleID))
+                    Text("Enter \(range.lowerBound)–\(range.upperBound)% for \(invalidDimension.label).")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+                Divider()
+                zoneSettings(selectedZone)
+            }
+        }
+        .id(roleID)
+    }
+
     private func displayCanvas(roleID: DisplayRoleID, descriptor: DisplayDescriptor?) -> some View {
         let displayZones = zones(on: roleID)
+        let previewWidth = CGFloat(descriptor?.width ?? 1920)
+        let aspect = max(0.1, previewWidth / max(1, CGFloat(descriptor?.height ?? 1200)))
         return GeometryReader { proxy in
-            let displayRect = fittedDisplayRect(in: proxy.size, descriptor: descriptor)
+            let displayRect = CGRect(origin: .zero, size: proxy.size).insetBy(dx: 5, dy: 5)
             ZStack(alignment: .topLeading) {
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.58))
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(Color(nsColor: .windowBackgroundColor))
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor))
                     .overlay {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.16), lineWidth: 1.5)
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.15))
                     }
-                    .frame(width: displayRect.width, height: displayRect.height)
-                    .position(x: displayRect.midX, y: displayRect.midY)
 
                 ForEach(displayZones) { zone in
-                    let previewWidth = CGFloat(descriptor?.width ?? 1920)
-                    let rect = LayoutEngine().zoneFrame(for: zone, in: displayRect,
+                    let displayedZone = zoneWithDraftFrame(zone)
+                    let rect = LayoutEngine().zoneFrame(for: displayedZone, in: displayRect,
                         spacing: profile.zoneSpacing * displayRect.width / max(1, previewWidth))
                     ZoneRectView(
                         zone: zone,
                         rect: rect,
-                        isSelected: zone.id == selectedZoneID,
+                        isSelected: dragStartFrames.isEmpty ? zone.id == selectedZoneID : dragStartFrames[zone.id] != nil,
                         select: { selectedZoneID = zone.id },
                         drag: dragGesture(zoneID: zone.id, roleID: roleID, displayRect: displayRect),
                         resize: resizeGesture(zoneID: zone.id, roleID: roleID, displayRect: displayRect)
                     )
                 }
 
-                SelectTargetOverlay(
-                    zones: displayZones,
-                    displayRect: displayRect,
-                    selectedZoneID: selectedZoneID,
-                    select: { selectedZoneID = $0 }
-                )
-                .zIndex(100)
-
-                if let selectedZone, displayRole(for: selectedZone) == roleID {
+                if !snapGuides.isEmpty, displayZones.contains(where: { draftFrames[$0.id] != nil }) {
                     ZoneSnapGuides(guides: snapGuides, displayRect: displayRect)
                         .zIndex(110)
-                    GeometryGuides(
-                        frame: selectedZone.frame,
-                        displayRect: displayRect,
-                        value: { percentValue(zoneID: selectedZone.id, dimension: $0) },
-                        allowedRange: { allowedRange(for: $0, zoneID: selectedZone.id, frame: selectedZone.frame) },
-                        commit: { dimension, value in
-                            commitPercent(value, zoneID: selectedZone.id, dimension: dimension)
-                        }
-                    )
-                    .zIndex(120)
                 }
             }
+            .coordinateSpace(name: roleID)
         }
-        .frame(height: 320)
+        .aspectRatio(aspect, contentMode: .fit)
     }
 
     private func zoneSettings(_ zone: Zone) -> some View {
         let defaults = profile.zoneAppearance
         let appearance = profile.appearance(for: zone)
-        return VStack(alignment: .leading, spacing: 12) {
-            Picker("Zone", selection: $selectedZoneID) {
-                ForEach(profile.zones) { candidate in Text(candidate.name).tag(Optional(candidate.id)) }
+        return VStack(alignment: .leading, spacing: 0) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Selected zone").font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                Picker("Zone", selection: Binding(get: { selectedZoneID }, set: { id in
+                    selectedZoneID = id
+                    if let selectedZone { revealDisplay(displayRole(for: selectedZone)) }
+                })) {
+                    ForEach(profile.zones) { candidate in Text(candidate.name).tag(Optional(candidate.id)) }
+                }
+                .labelsHidden()
             }
+            .padding(.bottom, 7)
             if !profile.displayRoles.isEmpty {
-                Picker("Display", selection: displayRoleBinding(zoneID: zone.id)) {
-                    let currentRoleID = displayRole(for: zone)
-                    if !profile.displayRoles.contains(where: { $0.id == currentRoleID }) {
-                        Text("Unavailable display").tag(currentRoleID)
+                HStack(alignment: .firstTextBaseline) {
+                    Text("Display")
+                    Spacer()
+                    Picker("Display", selection: displayRoleBinding(zoneID: zone.id)) {
+                        let currentRoleID = displayRole(for: zone)
+                        if !profile.displayRoles.contains(where: { $0.id == currentRoleID }) {
+                            Text("Unavailable display").tag(currentRoleID)
+                        }
+                        ForEach(profile.displayRoles) { role in Text(role.name).tag(role.id) }
                     }
-                    ForEach(profile.displayRoles) { role in Text(role.name).tag(role.id) }
+                    .labelsHidden()
                 }
+                .padding(.vertical, 7)
             }
-            Picker("Zone type", selection: presentationBinding(zoneID: zone.id)) {
-                Text("Use profile default (\(defaults.presentation.rawValue))").tag(nil as ZonePresentationOption?)
-                ForEach(ZonePresentationOption.allCases, id: \.self) { option in
-                    Text(option.rawValue).tag(Optional(option))
+            overrideRow("Zone type", isCustom: zone.windowPresentation != nil, reset: {
+                guard let index = profile.zones.firstIndex(where: { $0.id == zone.id }) else { return }
+                profile.zones[index].useProfilePresentation()
+                commit()
+            }) {
+                Picker("Zone type", selection: presentationBinding(zoneID: zone.id)) {
+                    ForEach(ZonePresentationOption.allCases, id: \.self) { option in
+                        Text(option.rawValue).tag(option)
+                    }
                 }
+                .labelsHidden()
             }
             if appearance.presentation == .tabFrame {
-                Picker("Frame border", selection: borderOverrideBinding(zoneID: zone.id)) {
-                    Text("Use profile default (\(Int(defaults.tabBorderWidth)) pt)").tag(false)
-                    Text("Custom").tag(true)
-                }
-                if zone.tabBorderWidth != nil {
-                    FrameBorderControl(width: zoneValueBinding(zone.id, \.tabBorderWidth, default: defaults.tabBorderWidth),
-                                       commit: commit)
+                overrideRow("Frame border", isCustom: zone.tabBorderWidth != nil, reset: {
+                    resetOverride(zone.id, \.tabBorderWidth)
+                }) {
+                    SettingsPointField(value: zoneValueBinding(zone.id, \.tabBorderWidth, default: defaults.tabBorderWidth),
+                                       range: ZoneTabMetrics.borderWidthRange, title: "Frame border", commit: commit)
                 }
             }
             if appearance.presentation == .peekStack {
-                Toggle("Override profile peek settings", isOn: peekOverrideBinding(zoneID: zone.id))
-                if zone.peekWidth != nil || zone.peekDirection != nil {
-                    ZonePeekControls(width: zoneValueBinding(zone.id, \.peekWidth, default: defaults.peekWidth),
-                                     direction: zoneValueBinding(zone.id, \.peekDirection, default: defaults.peekDirection),
-                                     commit: commit)
+                overrideRow("Peek edge", isCustom: zone.peekDirection != nil, reset: {
+                    resetOverride(zone.id, \.peekDirection)
+                }) {
+                    Picker("Peek edge", selection: zoneValueBinding(zone.id, \.peekDirection, default: defaults.peekDirection, save: true)) {
+                        ForEach(ZonePeekDirection.allCases) { Text($0.title).tag($0) }
+                    }
+                    .labelsHidden()
+                }
+                overrideRow("Peek offset", isCustom: zone.peekWidth != nil, reset: {
+                    resetOverride(zone.id, \.peekWidth)
+                }) {
+                    SettingsPointField(value: zoneValueBinding(zone.id, \.peekWidth, default: defaults.peekWidth),
+                                       range: 8...160, title: "Peek offset", commit: commit)
                 }
             }
         }
         .pickerStyle(.menu)
-        .frame(maxWidth: 420, alignment: .leading)
+    }
+
+    private func overrideRow<Content: View>(_ title: String, isCustom: Bool, reset: @escaping () -> Void,
+                                            @ViewBuilder control: () -> Content) -> some View {
+        VStack(spacing: 0) {
+            Divider()
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                Text(title)
+                Spacer()
+                HStack(spacing: 6) {
+                    if isCustom {
+                        Button(action: reset) {
+                            Image(systemName: "arrow.uturn.backward").frame(width: 16)
+                        }
+                        .buttonStyle(.borderless)
+                        .accessibilityLabel("Reset \(title) to profile")
+                        .help("Reset to profile default")
+                    }
+                    Text(isCustom ? "Zone override" : "Profile default")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                control()
+            }
+            .padding(.vertical, 7)
+        }
+    }
+
+    private func geometrySettings(_ zone: Zone) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        return HStack(spacing: 14) {
+            Text("Geometry").font(.subheadline.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+            geometryField(.x, for: zone)
+            geometryField(.y, for: zone)
+            geometryField(.width, for: zone)
+            geometryField(.height, for: zone)
+            if lastGeometryEdit?.undoFrames(for: zone.id, in: profile.zones) != nil {
+                Divider().frame(height: 18)
+                Button("Undo", systemImage: "arrow.uturn.backward", action: undoGeometryEdit)
+                    .buttonStyle(.borderless)
+                    .disabled(!draftFrames.isEmpty)
+                    .help("Undo the last geometry change to this zone")
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 4)
+        .fixedSize()
+        .background {
+            shape.fill(.regularMaterial)
+                .shadow(color: .black.opacity(0.16), radius: 6, y: 2)
+        }
+        .overlay {
+            shape.strokeBorder(Color.primary.opacity(0.12))
+                .allowsHitTesting(false)
+        }
+        .id(zone.id)
+    }
+
+    private func zoneWithDraftFrame(_ zone: Zone) -> Zone {
+        guard let frame = draftFrames[zone.id] else { return zone }
+        var zone = zone
+        zone.frame = frame
+        return zone
+    }
+
+    private func geometryField(_ dimension: ZoneDimension, for zone: Zone) -> some View {
+        HStack(spacing: 5) {
+            Text(dimension.label)
+            HStack(spacing: 3) {
+                TransactionalPercentField(
+                    value: percentValue(zoneID: zone.id, dimension: dimension),
+                    allowedRange: dimension.allowedRange(for: zone, on: zones(on: displayRole(for: zone))),
+                    accessibilityLabel: "\(dimension.label) percentage",
+                    validationChanged: { isInvalid in
+                        if isInvalid {
+                            invalidDimension = dimension
+                        } else if invalidDimension == dimension {
+                            invalidDimension = nil
+                        }
+                    },
+                    commit: { commitPercent($0, zoneID: zone.id, dimension: dimension) }
+                )
+                .frame(width: 38)
+                Text("%").foregroundStyle(.secondary)
+            }
+        }
     }
 
     private var selectedZone: Zone? {
@@ -150,52 +278,39 @@ struct ProfileLayoutEditor: View {
         profile.zones.filter { displayRole(for: $0) == roleID }
     }
 
-    private func presentationBinding(zoneID: ZoneID) -> Binding<ZonePresentationOption?> {
+    private func presentationBinding(zoneID: ZoneID) -> Binding<ZonePresentationOption> {
         Binding(get: {
-            guard let zone = profile.zones.first(where: { $0.id == zoneID }), zone.windowPresentation != nil else { return nil }
-            return ZonePresentationOption(zone: zone)
+            guard let zone = profile.zones.first(where: { $0.id == zoneID }) else { return profile.zoneAppearance.presentation }
+            return profile.appearance(for: zone).presentation
         }, set: { option in
-            guard let index = profile.zones.firstIndex(where: { $0.id == zoneID }) else { return }
-            if let option { option.apply(to: &profile.zones[index]) }
-            else { profile.zones[index].useProfilePresentation() }
+            guard let index = profile.zones.firstIndex(where: { $0.id == zoneID }),
+                  profile.appearance(for: profile.zones[index]).presentation != option else { return }
+            option.apply(to: &profile.zones[index])
             commit()
         })
     }
 
-    private func borderOverrideBinding(zoneID: ZoneID) -> Binding<Bool> {
-        Binding(get: { profile.zones.first { $0.id == zoneID }?.tabBorderWidth != nil }, set: { isCustom in
-            guard let index = profile.zones.firstIndex(where: { $0.id == zoneID }) else { return }
-            profile.zones[index].tabBorderWidth = isCustom ? profile.zoneAppearance.tabBorderWidth : nil
-            commit()
-        })
-    }
-
-    private func peekOverrideBinding(zoneID: ZoneID) -> Binding<Bool> {
-        Binding(get: {
-            guard let zone = profile.zones.first(where: { $0.id == zoneID }) else { return false }
-            return zone.peekWidth != nil || zone.peekDirection != nil
-        }, set: { isCustom in
-            guard let index = profile.zones.firstIndex(where: { $0.id == zoneID }) else { return }
-            profile.zones[index].peekWidth = isCustom ? profile.zoneAppearance.peekWidth : nil
-            profile.zones[index].peekDirection = isCustom ? profile.zoneAppearance.peekDirection : nil
-            commit()
-        })
+    private func resetOverride<Value>(_ zoneID: ZoneID, _ keyPath: WritableKeyPath<Zone, Value?>) {
+        guard let index = profile.zones.firstIndex(where: { $0.id == zoneID }) else { return }
+        profile.zones[index][keyPath: keyPath] = nil
+        commit()
     }
 
     private func zoneValueBinding<Value>(_ zoneID: ZoneID, _ keyPath: WritableKeyPath<Zone, Value?>,
-                                         default inherited: Value) -> Binding<Value> {
+                                         default inherited: Value, save: Bool = false) -> Binding<Value> {
         Binding(get: { profile.zones.first { $0.id == zoneID }?[keyPath: keyPath] ?? inherited }, set: { value in
             guard let index = profile.zones.firstIndex(where: { $0.id == zoneID }) else { return }
             profile.zones[index][keyPath: keyPath] = value
+            if save { commit() }
         })
     }
 
     private func dragGesture(zoneID: ZoneID, roleID: DisplayRoleID, displayRect: CGRect) -> some Gesture {
-        DragGesture()
+        DragGesture(coordinateSpace: .named(roleID))
             .onChanged { value in
                 guard let zoneIndex = profile.zones.firstIndex(where: { $0.id == zoneID }) else { return }
                 if dragStartFrames[zoneID] == nil {
-                    selectedZoneID = zoneID
+                    // Keep the selected display's controls in place until the drag ends.
                     dragStartFrames[zoneID] = profile.zones[zoneIndex].frame
                 }
                 guard let start = dragStartFrames[zoneID] else { return }
@@ -212,18 +327,17 @@ struct ProfileLayoutEditor: View {
                     verticalThreshold: 6 / Double(max(1, displayRect.height)),
                     isDisabled: NSEvent.modifierFlags.contains(.option)
                 )
-                profile.zones[zoneIndex].frame = result.frame
+                draftFrames = [zoneID: result.frame]
                 snapGuides = result.guides
             }
             .onEnded { _ in
                 dragStartFrames[zoneID] = nil
-                snapGuides = []
-                commit()
+                commitDraftFrames(for: zoneID)
             }
     }
 
     private func resizeGesture(zoneID: ZoneID, roleID: DisplayRoleID, displayRect: CGRect) -> some Gesture {
-        DragGesture()
+        DragGesture(coordinateSpace: .named(roleID))
             .onChanged { value in
                 guard profile.zones.contains(where: { $0.id == zoneID }) else { return }
                 if resizeStartLayouts[zoneID] == nil {
@@ -262,60 +376,41 @@ struct ProfileLayoutEditor: View {
                     linkHorizontalBoundary: true,
                     linkVerticalBoundary: true
                 )
-                apply(layout: layout)
+                draftFrames = layout
                 snapGuides = result.guides
             }
             .onEnded { _ in
                 resizeStartLayouts[zoneID] = nil
-                snapGuides = []
-                commit()
+                commitDraftFrames(for: zoneID)
             }
     }
 
-    private var zonesOnEditingDisplay: [Zone] {
-        selectedZone.map { zones(on: displayRole(for: $0)) } ?? []
+    private func commitDraftFrames(for zoneID: ZoneID) {
+        let frames = draftFrames
+        draftFrames = [:]
+        snapGuides = []
+        selectedZoneID = zoneID
+        commitGeometryEdit(frames, for: zoneID)
+    }
+
+    private func commitGeometryEdit(_ frames: [ZoneID: NormalizedFrame], for zoneID: ZoneID) {
+        guard let edit = ZoneGeometryEdit(zoneID: zoneID, zones: profile.zones, frames: frames) else { return }
+        apply(layout: frames)
+        lastGeometryEdit = edit
+        commit()
+    }
+
+    private func undoGeometryEdit() {
+        guard draftFrames.isEmpty, let selectedZoneID,
+              let frames = lastGeometryEdit?.undoFrames(for: selectedZoneID, in: profile.zones) else { return }
+        apply(layout: frames)
+        lastGeometryEdit = nil
+        commit()
     }
 
     private func percentValue(zoneID: ZoneID, dimension: ZoneDimension) -> Int {
         guard let frame = profile.zones.first(where: { $0.id == zoneID })?.frame else { return 0 }
-        return Int((dimension.value(in: frame) * 100).rounded())
-    }
-
-    private func allowedRange(
-        for dimension: ZoneDimension,
-        zoneID: ZoneID,
-        frame: NormalizedFrame
-    ) -> ClosedRange<Int> {
-        switch dimension {
-        case .x:
-            return 0...max(0, Int(((1 - frame.width) * 100).rounded()))
-        case .y:
-            return 0...max(0, Int(((1 - frame.height) * 100).rounded()))
-        case .width:
-            let adjacentMaximum = zonesOnEditingDisplay
-                .filter {
-                    $0.id != zoneID
-                        && abs($0.frame.x - (frame.x + frame.width)) <= 0.005
-                        && min(frame.y + frame.height, $0.frame.y + $0.frame.height)
-                            - max(frame.y, $0.frame.y) > 0.01
-                }
-                .map { $0.frame.x + $0.frame.width - frame.x - 0.05 }
-                .min()
-            let maximum = min(1 - frame.x, adjacentMaximum ?? 1)
-            return 5...max(5, Int(floor(maximum * 100)))
-        case .height:
-            let adjacentMaximum = zonesOnEditingDisplay
-                .filter {
-                    $0.id != zoneID
-                        && abs($0.frame.y - (frame.y + frame.height)) <= 0.005
-                        && min(frame.x + frame.width, $0.frame.x + $0.frame.width)
-                            - max(frame.x, $0.frame.x) > 0.01
-                }
-                .map { $0.frame.y + $0.frame.height - frame.y - 0.05 }
-                .min()
-            let maximum = min(1 - frame.y, adjacentMaximum ?? 1)
-            return 5...max(5, Int(floor(maximum * 100)))
-        }
+        return dimension.percent(in: draftFrames[zoneID] ?? frame)
     }
 
     private func commitPercent(
@@ -323,33 +418,21 @@ struct ProfileLayoutEditor: View {
         zoneID: ZoneID,
         dimension: ZoneDimension
     ) {
-        guard let zoneIndex = profile.zones.firstIndex(where: { $0.id == zoneID }) else { return }
-        let originalLayout = Dictionary(
-            uniqueKeysWithValues: zonesOnEditingDisplay.map { ($0.id, $0.frame) }
-        )
-        var proposed = profile.zones[zoneIndex].frame
-        dimension.set(Double(value) / 100, in: &proposed)
-        proposed = proposed.roundedToPercentStep()
-        if dimension == .width || dimension == .height {
-            apply(layout: ZoneSharedBoundaryPolicy().resizedLayout(
-                zoneID: zoneID,
-                from: originalLayout,
-                to: proposed,
-                linkHorizontalBoundary: dimension == .width,
-                linkVerticalBoundary: dimension == .height
-            ))
-        } else {
-            profile.zones[zoneIndex].frame = proposed
-        }
-        commit()
+        guard let zone = profile.zones.first(where: { $0.id == zoneID }),
+              value != dimension.percent(in: zone.frame) else { return }
+        let displayZones = zones(on: displayRole(for: zone))
+        guard dimension.allowedRange(for: zone, on: displayZones).contains(value) else { return }
+        commitGeometryEdit(dimension.frames(for: value, zone: zone, on: displayZones), for: zoneID)
     }
 
     private func apply(layout: [ZoneID: NormalizedFrame]) {
-        for zoneIndex in profile.zones.indices {
-            if let frame = layout[profile.zones[zoneIndex].id] {
-                profile.zones[zoneIndex].frame = frame
+        var zones = profile.zones
+        for index in zones.indices {
+            if let frame = layout[zones[index].id] {
+                zones[index].frame = frame
             }
         }
+        if zones != profile.zones { profile.zones = zones }
     }
 
     private func displayRoleBinding(zoneID: ZoneID) -> Binding<DisplayRoleID> {
@@ -363,77 +446,41 @@ struct ProfileLayoutEditor: View {
                 guard let zoneIndex = profile.zones.firstIndex(where: { $0.id == zoneID }) else { return }
                 profile.zones[zoneIndex].displayRoleID = roleID
                 commit()
+                revealDisplay(roleID)
             }
         )
     }
 
-    private func fittedDisplayRect(in size: CGSize, descriptor: DisplayDescriptor?) -> CGRect {
-        let inset: CGFloat = 28
-        let topInset: CGFloat = 28
-        let available = CGSize(width: max(1, size.width - inset * 2), height: max(1, size.height - inset - topInset))
-        let aspect = descriptor.map {
-            CGFloat($0.width) / max(1, CGFloat($0.height))
-        } ?? CGFloat(16.0 / 10.0)
-        let width = min(available.width, available.height * aspect)
-        let height = width / aspect
-        return CGRect(
-            x: (size.width - width) / 2,
-            y: topInset + (available.height - height) / 2,
-            width: width,
-            height: height
-        )
-    }
 }
 
-private struct SelectTargetOverlay: View {
-    private let resolver = HotZoneResolver(topOffset: 16, edgePadding: 16)
-
-    var zones: [Zone]
-    var displayRect: CGRect
-    var selectedZoneID: ZoneID?
-    var select: (ZoneID) -> Void
-
-    var body: some View {
-        let targets = targetFrames()
-        ZStack(alignment: .topLeading) {
-            ForEach(targets, id: \.zoneID) { target in
-                let zone = zones.first { $0.id == target.zoneID }
-                Button {
-                    select(target.zoneID)
-                } label: {
-                    HStack(spacing: 10) {
-                        Text(ZoneNameResolver().name(for: target.zoneID, in: zones))
-                            .font(.callout.weight(.semibold))
-                            .lineLimit(1)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-
-                        ZoneIconView(frame: zone?.frame ?? .full)
-                            .frame(width: 34, height: 21)
-                    }
-                    .padding(.horizontal, 14)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .stroke(target.zoneID == selectedZoneID ? Color.accentColor : Color.primary.opacity(0.18), lineWidth: target.zoneID == selectedZoneID ? 2 : 1)
-                }
-                .shadow(color: .black.opacity(0.16), radius: 14, y: 8)
-                .frame(width: target.frame.width, height: target.frame.height)
-                .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .position(x: target.frame.midX, y: target.frame.midY)
-            }
-        }
-        .frame(width: displayRect.maxX + 1, height: displayRect.maxY + 1, alignment: .topLeading)
-        .allowsHitTesting(true)
+struct ZoneGeometryEdit {
+    private struct Change {
+        var displayRoleID: DisplayRoleID?
+        var before: NormalizedFrame
+        var after: NormalizedFrame
     }
 
-    private func targetFrames() -> [ZoneFrame] {
-        resolver.dropTargets(for: zones.map {
-            ZoneFrame(zoneID: $0.id, frame: $0.frame.rect(in: displayRect))
+    private let zoneID: ZoneID
+    private let changes: [ZoneID: Change]
+
+    init?(zoneID: ZoneID, zones: [Zone], frames: [ZoneID: NormalizedFrame]) {
+        self.zoneID = zoneID
+        changes = Dictionary(uniqueKeysWithValues: zones.compactMap { zone in
+            guard let frame = frames[zone.id], frame != zone.frame else { return nil }
+            return (zone.id, Change(displayRoleID: zone.displayRoleID, before: zone.frame, after: frame))
         })
+        guard !changes.isEmpty else { return nil }
+    }
+
+    func undoFrames(for selectedZoneID: ZoneID, in zones: [Zone]) -> [ZoneID: NormalizedFrame]? {
+        guard selectedZoneID == zoneID else { return nil }
+        let matching = zones.compactMap { zone -> (ZoneID, NormalizedFrame)? in
+            guard let change = changes[zone.id], change.displayRoleID == zone.displayRoleID,
+                  change.after == zone.frame else { return nil }
+            return (zone.id, change.before)
+        }
+        guard matching.count == changes.count else { return nil }
+        return Dictionary(uniqueKeysWithValues: matching)
     }
 }
 
@@ -446,28 +493,65 @@ private struct ZoneRectView<Drag: Gesture, Resize: Gesture>: View {
     var resize: Resize
 
     var body: some View {
-        RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .fill(isSelected ? Color.blue.opacity(0.16) : Color.clear)
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .stroke(isSelected ? Color.blue.opacity(0.82) : Color.gray.opacity(0.46), lineWidth: isSelected ? 2.5 : 1.25)
-            )
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        shape
+            .fill(isSelected ? Color.accentColor.opacity(0.16) : Color(nsColor: .windowBackgroundColor).opacity(0.85))
+            .overlay {
+                shape.strokeBorder(isSelected ? Color.accentColor : Color.primary.opacity(0.13),
+                                   lineWidth: isSelected ? 2 : 1)
+            }
+            .overlay {
+                if rect.width >= 42 && rect.height >= 20 {
+                    Text(zone.name)
+                        .font(.callout.weight(isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? .primary : .secondary)
+                        .lineLimit(1)
+                        .padding(.horizontal, 6)
+                        .allowsHitTesting(false)
+                }
+            }
+            .contentShape(shape)
+            .onTapGesture(perform: select)
+            .gesture(drag)
             .overlay(alignment: .bottomTrailing) {
-                Color.clear
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
-                    .gesture(resize)
-                    .accessibilityLabel("Resize \(zone.name)")
+                if isSelected {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .frame(width: 23, height: 23)
+                        .contentShape(Rectangle())
+                        .highPriorityGesture(resize)
+                        .accessibilityHidden(true)
+                }
             }
             .frame(width: rect.width, height: rect.height)
             .position(x: rect.midX, y: rect.midY)
             .zIndex(isSelected ? 10 : 1)
-            .onTapGesture(perform: select)
-            .gesture(drag)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(zone.name)
+            .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
+            .accessibilityAction(.default) { select() }
     }
 }
 
-private enum ZoneDimension: Equatable {
+private struct ZoneGeometryDock: Layout {
+    var center: Double
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let panel = subviews[0].sizeThatFits(.unspecified)
+        let width = proposal.width.flatMap { $0.isFinite ? $0 : nil } ?? panel.width
+        return CGSize(width: max(width, panel.width), height: panel.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let panel = subviews[0].sizeThatFits(.unspecified)
+        let leading = bounds.minX + bounds.width * center - panel.width / 2
+        let x = max(bounds.minX, min(leading, bounds.maxX - panel.width))
+        subviews[0].place(at: CGPoint(x: x, y: bounds.minY), anchor: .topLeading, proposal: .unspecified)
+    }
+}
+
+enum ZoneDimension {
     case x
     case y
     case width
@@ -475,23 +559,52 @@ private enum ZoneDimension: Equatable {
 
     var label: String {
         switch self {
-        case .x: "x"
-        case .y: "y"
-        case .width: "w"
-        case .height: "h"
+        case .x: "X"
+        case .y: "Y"
+        case .width: "Width"
+        case .height: "Height"
         }
     }
 
-    func value(in frame: NormalizedFrame) -> Double {
+    func percent(in frame: NormalizedFrame) -> Int {
+        let value: Double
         switch self {
-        case .x: frame.x
-        case .y: frame.y
-        case .width: frame.width
-        case .height: frame.height
+        case .x: value = frame.x
+        case .y: value = frame.y
+        case .width: value = frame.width
+        case .height: value = frame.height
+        }
+        return Int((value * 100).rounded())
+    }
+
+    func allowedRange(for zone: Zone, on displayZones: [Zone]) -> ClosedRange<Int> {
+        switch self {
+        case .x: return 0...(100 - Self.width.percent(in: zone.frame))
+        case .y: return 0...(100 - Self.height.percent(in: zone.frame))
+        case .width, .height:
+            let maximum = frames(for: 100, zone: zone, on: displayZones)[zone.id] ?? zone.frame
+            return 5...percent(in: maximum)
         }
     }
 
-    func set(_ value: Double, in frame: inout NormalizedFrame) {
+    func frames(for value: Int, zone: Zone, on displayZones: [Zone]) -> [ZoneID: NormalizedFrame] {
+        var proposed = zone.frame
+        set(Double(value) / 100, in: &proposed)
+        proposed = proposed.roundedToPercentStep()
+        guard self == .width || self == .height else { return [zone.id: proposed] }
+        let currentLayout = Dictionary(uniqueKeysWithValues: displayZones.map { ($0.id, $0.frame) })
+        return ZoneSharedBoundaryPolicy().resizedLayout(
+            zoneID: zone.id, from: currentLayout, to: proposed,
+            linkHorizontalBoundary: self == .width, linkVerticalBoundary: self == .height
+        )
+    }
+
+    static func nudged(_ text: String, fallback: Int, by delta: Int, in allowed: ClosedRange<Int>) -> Int {
+        let current = min(allowed.upperBound, max(allowed.lowerBound, Int(text) ?? fallback))
+        return min(allowed.upperBound, max(allowed.lowerBound, current + delta))
+    }
+
+    private func set(_ value: Double, in frame: inout NormalizedFrame) {
         switch self {
         case .x: frame.x = value
         case .y: frame.y = value
@@ -538,235 +651,11 @@ private struct ZoneSnapGuides: View {
     }
 }
 
-private struct GeometryGuides: View {
-    var frame: NormalizedFrame
-    var displayRect: CGRect
-    var value: (ZoneDimension) -> Int
-    var allowedRange: (ZoneDimension) -> ClosedRange<Int>
-    var commit: (ZoneDimension, Int) -> Void
-
-    var body: some View {
-        let zoneRect = frame.rect(in: displayRect)
-        let horizontalGap = zoneRect.minX - displayRect.minX
-        let verticalGap = zoneRect.minY - displayRect.minY
-        let horizontalBadgeWidth: CGFloat = 86
-        let verticalBadgeHeight: CGFloat = 30
-        let proposedXBadgeX = horizontalGap >= horizontalBadgeWidth + 12
-            ? displayRect.minX + horizontalGap / 2
-            : displayRect.minX - horizontalBadgeWidth / 2 - 10
-        let xBadgeX = max(horizontalBadgeWidth / 2 + 8, proposedXBadgeX)
-        let yBadgeY = verticalGap >= verticalBadgeHeight + 12
-            ? displayRect.minY + verticalGap / 2
-            : displayRect.minY - verticalBadgeHeight / 2 - 10
-        let minimumVerticalControlY = zoneRect.minY + verticalBadgeHeight / 2 + 10
-        let maximumVerticalControlY = max(
-            minimumVerticalControlY,
-            zoneRect.maxY - verticalBadgeHeight / 2 - 10
-        )
-        let verticalControlY = min(
-            maximumVerticalControlY,
-            max(minimumVerticalControlY, zoneRect.minY + zoneRect.height * 0.72)
-        )
-
-        ZStack(alignment: .topLeading) {
-            GuideLine(
-                orientation: .horizontal,
-                rect: CGRect(
-                    x: displayRect.minX,
-                    y: verticalControlY,
-                    width: max(0, horizontalGap),
-                    height: 1
-                ),
-                dimension: .x,
-                value: value(.x),
-                allowedRange: allowedRange(.x),
-                commit: { commit(.x, $0) },
-                badgePosition: CGPoint(x: xBadgeX, y: verticalControlY)
-            )
-            GuideLine(
-                orientation: .vertical,
-                rect: CGRect(
-                    x: zoneRect.midX,
-                    y: displayRect.minY,
-                    width: 1,
-                    height: max(0, verticalGap)
-                ),
-                dimension: .y,
-                value: value(.y),
-                allowedRange: allowedRange(.y),
-                commit: { commit(.y, $0) },
-                badgePosition: CGPoint(x: zoneRect.midX, y: yBadgeY)
-            )
-            GuideLine(
-                orientation: .horizontal,
-                rect: CGRect(
-                    x: zoneRect.minX,
-                    y: max(zoneRect.minY + 14, zoneRect.maxY - 18),
-                    width: zoneRect.width,
-                    height: 1
-                ),
-                dimension: .width,
-                value: value(.width),
-                allowedRange: allowedRange(.width),
-                commit: { commit(.width, $0) },
-                badgePosition: CGPoint(x: zoneRect.midX, y: max(zoneRect.minY + 14, zoneRect.maxY - 18))
-            )
-            GuideLine(
-                orientation: .vertical,
-                rect: CGRect(
-                    x: max(zoneRect.minX + 18, zoneRect.maxX - 18),
-                    y: zoneRect.minY,
-                    width: 1,
-                    height: zoneRect.height
-                ),
-                dimension: .height,
-                value: value(.height),
-                allowedRange: allowedRange(.height),
-                commit: { commit(.height, $0) },
-                badgePosition: CGPoint(
-                    x: max(zoneRect.minX + 18, zoneRect.maxX - 18),
-                    y: verticalControlY
-                )
-            )
-        }
-        .frame(width: displayRect.maxX + 96, height: displayRect.maxY + 48, alignment: .topLeading)
-    }
-}
-
-private struct GuideLine: View {
-    enum Orientation {
-        case horizontal
-        case vertical
-    }
-
-    var orientation: Orientation
-    var rect: CGRect
-    var dimension: ZoneDimension
-    var value: Int
-    var allowedRange: ClosedRange<Int>
-    var commit: (Int) -> Void
-    var badgePosition: CGPoint
-
-    var body: some View {
-        ZStack(alignment: .topLeading) {
-            DimensionGuideShape(
-                orientation: orientation,
-                showsArrowheads: showsArrowheads
-            )
-                .stroke(
-                    Color.secondary.opacity(0.68),
-                    style: StrokeStyle(lineWidth: 1.5, lineCap: .round, lineJoin: .round)
-                )
-                .frame(
-                    width: max(
-                        2,
-                        orientation == .horizontal ? rect.width : guideCrossAxisSize
-                    ),
-                    height: max(
-                        2,
-                        orientation == .horizontal ? guideCrossAxisSize : rect.height
-                    )
-                )
-                .position(x: rect.midX, y: rect.midY)
-
-            GuideValueBadge(
-                label: dimension.label,
-                value: value,
-                allowedRange: allowedRange,
-                commit: commit
-            )
-                .position(badgePosition)
-        }
-    }
-
-    private var guideLength: CGFloat {
-        orientation == .horizontal ? rect.width : rect.height
-    }
-
-    private var showsArrowheads: Bool {
-        guideLength >= 30
-    }
-
-    private var guideCrossAxisSize: CGFloat {
-        showsArrowheads ? 10 : 2
-    }
-}
-
-private struct DimensionGuideShape: Shape {
-    var orientation: GuideLine.Orientation
-    var showsArrowheads: Bool
-
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        let arrowDepth: CGFloat = 6
-        let arrowHalfWidth: CGFloat = 4
-
-        switch orientation {
-        case .horizontal:
-            let y = rect.midY
-            path.move(to: CGPoint(x: rect.minX, y: y))
-            path.addLine(to: CGPoint(x: rect.maxX, y: y))
-            if showsArrowheads {
-                path.move(to: CGPoint(x: rect.minX + arrowDepth, y: y - arrowHalfWidth))
-                path.addLine(to: CGPoint(x: rect.minX, y: y))
-                path.addLine(to: CGPoint(x: rect.minX + arrowDepth, y: y + arrowHalfWidth))
-                path.move(to: CGPoint(x: rect.maxX - arrowDepth, y: y - arrowHalfWidth))
-                path.addLine(to: CGPoint(x: rect.maxX, y: y))
-                path.addLine(to: CGPoint(x: rect.maxX - arrowDepth, y: y + arrowHalfWidth))
-            }
-        case .vertical:
-            let x = rect.midX
-            path.move(to: CGPoint(x: x, y: rect.minY))
-            path.addLine(to: CGPoint(x: x, y: rect.maxY))
-            if showsArrowheads {
-                path.move(to: CGPoint(x: x - arrowHalfWidth, y: rect.minY + arrowDepth))
-                path.addLine(to: CGPoint(x: x, y: rect.minY))
-                path.addLine(to: CGPoint(x: x + arrowHalfWidth, y: rect.minY + arrowDepth))
-                path.move(to: CGPoint(x: x - arrowHalfWidth, y: rect.maxY - arrowDepth))
-                path.addLine(to: CGPoint(x: x, y: rect.maxY))
-                path.addLine(to: CGPoint(x: x + arrowHalfWidth, y: rect.maxY - arrowDepth))
-            }
-        }
-        return path
-    }
-}
-
-private struct GuideValueBadge: View {
-    var label: String
-    var value: Int
-    var allowedRange: ClosedRange<Int>
-    var commit: (Int) -> Void
-
-    var body: some View {
-        HStack(spacing: 3) {
-            Text(label)
-                .foregroundStyle(.secondary)
-            TransactionalPercentField(
-                value: value,
-                allowedRange: allowedRange,
-                accessibilityLabel: "\(label) percentage",
-                commit: commit
-            )
-                .frame(width: 34)
-            Text("%")
-                .foregroundStyle(.secondary)
-        }
-        .font(.callout.monospacedDigit().weight(.semibold))
-        .padding(.horizontal, 8)
-        .padding(.vertical, 5)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .stroke(Color.primary.opacity(0.12), lineWidth: 1)
-        }
-        .fixedSize()
-    }
-}
-
 private struct TransactionalPercentField: NSViewRepresentable {
     var value: Int
     var allowedRange: ClosedRange<Int>
     var accessibilityLabel: String
+    var validationChanged: (Bool) -> Void
     var commit: (Int) -> Void
 
     func makeCoordinator() -> Coordinator {
@@ -776,11 +665,11 @@ private struct TransactionalPercentField: NSViewRepresentable {
     func makeNSView(context: Context) -> NSTextField {
         let field = NSTextField(string: String(value))
         field.delegate = context.coordinator
-        field.isBordered = false
-        field.drawsBackground = false
+        field.isBezeled = true
+        field.bezelStyle = .roundedBezel
+        field.drawsBackground = true
         field.alignment = .right
         field.font = .monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .semibold)
-        field.focusRingType = .none
         field.setAccessibilityLabel(accessibilityLabel)
         return field
     }
@@ -788,8 +677,10 @@ private struct TransactionalPercentField: NSViewRepresentable {
     func updateNSView(_ field: NSTextField, context: Context) {
         context.coordinator.parent = self
         field.setAccessibilityLabel(accessibilityLabel)
+        field.setAccessibilityHelp("Enter \(allowedRange.lowerBound)–\(allowedRange.upperBound) percent.")
         guard field.currentEditor() == nil else { return }
-        field.stringValue = String(value)
+        let text = String(value)
+        if field.stringValue != text { field.stringValue = text }
         field.textColor = .labelColor
     }
 
@@ -820,10 +711,11 @@ private struct TransactionalPercentField: NSViewRepresentable {
 
         func controlTextDidEndEditing(_ notification: Notification) {
             guard let field = notification.object as? NSTextField else { return }
-            if !didCommitDuringEditing {
-                commitDraft(in: field)
+            if !didCommitDuringEditing, !commitDraft(in: field) {
+                field.stringValue = String(originalValue)
             }
             field.textColor = .labelColor
+            parent.validationChanged(false)
         }
 
         func control(
@@ -837,6 +729,10 @@ private struct TransactionalPercentField: NSViewRepresentable {
                 didCommitDuringEditing = commitDraft(in: field)
                 if didCommitDuringEditing {
                     field.window?.makeFirstResponder(nil)
+                } else {
+                    NSSound.beep()
+                    validate(field)
+                    textView.selectAll(nil)
                 }
                 return true
             case #selector(NSResponder.cancelOperation(_:)):
@@ -857,10 +753,10 @@ private struct TransactionalPercentField: NSViewRepresentable {
         }
 
         private func nudge(_ field: NSTextField, delta: Int) {
-            let current = Int(field.stringValue) ?? parent.value
-            let next = min(parent.allowedRange.upperBound, max(parent.allowedRange.lowerBound, current + delta))
+            let next = ZoneDimension.nudged(field.stringValue, fallback: parent.value, by: delta, in: parent.allowedRange)
             field.stringValue = String(next)
             field.textColor = .labelColor
+            parent.validationChanged(false)
             originalValue = next
             parent.commit(next)
             field.currentEditor()?.selectAll(nil)
@@ -868,12 +764,7 @@ private struct TransactionalPercentField: NSViewRepresentable {
 
         @discardableResult
         private func commitDraft(in field: NSTextField) -> Bool {
-            guard let value = Int(field.stringValue), parent.allowedRange.contains(value) else {
-                NSSound.beep()
-                field.stringValue = String(originalValue)
-                field.textColor = .labelColor
-                return false
-            }
+            guard let value = Int(field.stringValue), parent.allowedRange.contains(value) else { return false }
             if value != originalValue {
                 parent.commit(value)
                 originalValue = value
@@ -882,10 +773,9 @@ private struct TransactionalPercentField: NSViewRepresentable {
         }
 
         private func validate(_ field: NSTextField) {
-            let value = Int(field.stringValue)
-            field.textColor = value.map(parent.allowedRange.contains) == true
-                ? .labelColor
-                : .systemRed
+            let isValid = Int(field.stringValue).map(parent.allowedRange.contains) == true
+            field.textColor = isValid ? .labelColor : .systemRed
+            parent.validationChanged(!isValid)
         }
     }
 }

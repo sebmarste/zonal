@@ -323,42 +323,83 @@ final class WindowRecoveryTests: XCTestCase {
         XCTAssertGreaterThan(policy.suppressionDuration, policy.settleDelay)
     }
 
-    func testWindowConstraintRequiresRepeatedMatchingRefusal() {
-        let id = LiveWindowID.quartz(processIdentifier: 7, windowNumber: 9)
-        let requested = CGRect(x: 10, y: 20, width: 400, height: 300)
-        let refused = CGRect(x: 10, y: 20, width: 520, height: 300)
-        var memory = WindowConstraintMemory()
+    private let initialFrame = CGRect(x: 0, y: 0, width: 800, height: 600)
 
-        XCTAssertNil(memory.observe(windowID: id, requested: requested, actual: refused))
-        XCTAssertEqual(
-            memory.observe(windowID: id, requested: requested, actual: refused),
-            WindowSizeConstraints(minimumWidth: 520)
-        )
-        XCTAssertEqual(
-            memory.reachableSize(for: id, requested: requested.size),
-            CGSize(width: 520, height: 300)
-        )
+    private func constraintJob() -> AXPlacementJob {
+        AXPlacementJob(token: UUID(), windowID: .quartz(processIdentifier: 7, windowNumber: 9),
+            pid: 7, element: AXUIElementCreateApplication(7),
+            target: CGRect(x: 10, y: 20, width: 400, height: 300), container: nil)
     }
 
-    func testWindowConstraintLearnsRepeatedMaximumSizeRefusal() {
-        let id = LiveWindowID.quartz(processIdentifier: 7, windowNumber: 10)
-        let requested = CGRect(x: 0, y: 0, width: 1_380, height: 1_410)
-        let refused = CGRect(x: 710, y: 0, width: 670, height: 800)
+    func testWindowConstraintRequiresRepeatedMatchingRefusal() {
+        let job = constraintJob()
+        let refused = CGRect(x: 10, y: 20, width: 520, height: 300)
         var memory = WindowConstraintMemory()
+        XCTAssertNil(memory.observe(job, initial: initialFrame, actual: refused, write: .resized, now: 1))
+        XCTAssertEqual(memory.observe(job, initial: initialFrame, actual: refused, write: .resized, now: 2),
+                       WindowSizeConstraints(minimumWidth: 520))
+        var next = job
+        next.token = UUID()
+        XCTAssertTrue(memory.isKnownRefusal(next, current: refused, now: 3))
+        XCTAssertFalse(memory.isKnownRefusal(next, current: refused, now: 7), "Retry after the bounded hold")
+        XCTAssertEqual(memory.count, 0)
+    }
 
-        XCTAssertNil(memory.observe(windowID: id, requested: requested, actual: refused))
-        XCTAssertEqual(
-            memory.observe(windowID: id, requested: requested, actual: refused),
-            WindowSizeConstraints(maximumWidth: 670, maximumHeight: 800)
-        )
-        XCTAssertEqual(
-            memory.reachableSize(for: id, requested: requested.size),
-            CGSize(width: 670, height: 800)
-        )
-        XCTAssertEqual(
-            memory.reachableSize(for: id, requested: CGSize(width: 500, height: 600)),
-            CGSize(width: 500, height: 600)
-        )
+    func testWindowConstraintLearnsOnlyTheExactAlignedMaximumSizeRefusal() {
+        var job = constraintJob()
+        job.target = CGRect(x: 0, y: 0, width: 1380, height: 1410)
+        let refused = CGRect(x: 0, y: 0, width: 670, height: 800)
+        var memory = WindowConstraintMemory()
+        XCTAssertNil(memory.observe(job, initial: initialFrame, actual: refused, write: .resized))
+        XCTAssertEqual(memory.observe(job, initial: initialFrame, actual: refused, write: .resized),
+                       WindowSizeConstraints(maximumWidth: 670, maximumHeight: 800))
+        XCTAssertTrue(memory.isKnownRefusal(job, current: refused))
+        var changed = job
+        changed.target.size.width = 1000
+        var snapshot = memory
+        XCTAssertFalse(snapshot.isKnownRefusal(changed, current: refused))
+        changed = job
+        changed.container = CGRect(x: 0, y: 0, width: 2000, height: 1600)
+        snapshot = memory
+        XCTAssertFalse(snapshot.isKnownRefusal(changed, current: refused))
+        changed = job
+        changed.element = AXUIElementCreateApplication(8)
+        snapshot = memory
+        XCTAssertFalse(snapshot.isKnownRefusal(changed, current: refused))
+        snapshot = memory
+        XCTAssertFalse(snapshot.isKnownRefusal(job, current: refused.offsetBy(dx: 1, dy: 0)))
+        memory.retain([])
+        XCTAssertFalse(memory.isKnownRefusal(job, current: refused))
+    }
+
+    func testConstraintEvidenceRejectsMovedWindowsInconsistentReadsAndSupersession() {
+        let job = constraintJob()
+        let refused = CGRect(x: 10, y: 20, width: 520, height: 300)
+        let moved = refused.offsetBy(dx: 100, dy: 0)
+        var memory = WindowConstraintMemory()
+        XCTAssertNil(memory.observe(job, initial: initialFrame, actual: moved, write: .resized))
+        XCTAssertNil(memory.observe(job, initial: initialFrame, actual: moved, write: .resized))
+        XCTAssertNil(memory.observe(job, initial: initialFrame, actual: refused, write: .resized))
+        XCTAssertNil(memory.observe(job, initial: initialFrame, actual: refused, write: .failed(.cannotComplete)))
+        XCTAssertNil(memory.observe(job, initial: initialFrame, actual: refused, write: .resized))
+        XCTAssertNil(memory.observe(job, initial: initialFrame, actual: refused, write: .moved))
+        XCTAssertNil(memory.observe(job, initial: initialFrame, actual: refused, write: .resized))
+        var next = job
+        next.token = UUID()
+        XCTAssertNil(memory.observe(next, initial: initialFrame, actual: refused, write: .resized))
+        XCTAssertNil(memory.observe(next, initial: initialFrame, actual: refused.insetBy(dx: 0, dy: 5), write: .resized))
+        XCTAssertEqual(memory.count, 0)
+    }
+
+    func testConstraintAcceptsIntentionalTrailingEdgeAlignment() {
+        var job = constraintJob()
+        job.target = CGRect(x: 960, y: 500, width: 480, height: 400)
+        job.container = CGRect(x: 0, y: 25, width: 1440, height: 875)
+        let actual = CGRect(x: 1080, y: 600, width: 360, height: 300)
+        var memory = WindowConstraintMemory()
+        XCTAssertNil(memory.observe(job, initial: initialFrame, actual: actual, write: .resized))
+        XCTAssertEqual(memory.observe(job, initial: initialFrame, actual: actual, write: .resized),
+                       WindowSizeConstraints(maximumWidth: 360, maximumHeight: 300))
     }
 
     func testAccordionKeepsActiveWindowLastAndLimitsPeekArea() {

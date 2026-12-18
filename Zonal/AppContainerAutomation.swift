@@ -158,12 +158,9 @@ extension AppContainer {
         case .systemControlsStatus:
             return success("System controls status", result: LocalAutomationResult(state: .read, diagnostics: SystemControlPanels.shared.diagnostic))
         case .openSystemControl(let item):
-            func buttons(_ view: NSView) -> [SystemControlNativeButton] {
-                if let button = view as? SystemControlNativeButton, button.items.contains(item) { return [button] }
-                return view.subviews.flatMap(buttons)
-            }
-            let targets = NSApp.windows.filter { $0 is ZoneTabPanel && $0.isVisible }
-                .flatMap { $0.contentView.map(buttons) ?? [] }
+            let targets = NSApp.windows.compactMap { $0 as? ZoneTabPanel }
+                .flatMap { $0.clickableControls(of: SystemControlNativeButton.self) }
+                .filter { $0.items.contains(item) }
             guard targets.count == 1, targets[0].openPanel(selected: item) else {
                 return failure("control_unavailable", "System control missing or ambiguous")
             }

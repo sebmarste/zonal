@@ -25,6 +25,7 @@ final class AppContainer: ObservableObject {
     @Published private(set) var healthFindings: [ZonalHealthFinding] = []
 
     private let permissions = PermissionsController()
+    let performanceCapture = PerformanceCapture()
     private let launchAtLoginService: LaunchAtLoginServicing = SystemLaunchAtLoginService()
     private let nativeMenuBar = NativeMenuBar()
     private var nativeMenuBarObserver: NSObjectProtocol?
@@ -80,6 +81,7 @@ final class AppContainer: ObservableObject {
         prepareDrag: { [weak self] id in self?.workspaceState.tabDragPlan(assignmentID: id) },
         isSuspended: { [weak self] in self?.restoreEngine.isTabPresentationSuspended ?? true }
     )
+    var nativeMenuMirror: NativeMenuMirror? { zoneTabs.nativeMenuMirror }
     private(set) lazy var appCommands = AppCommandsController()
     lazy var switcher = SwitcherController(workspaceState: workspaceState)
     private lazy var hotZoneOverlay = HotZoneOverlayController()
@@ -161,7 +163,8 @@ final class AppContainer: ObservableObject {
             return true
         }
         applyTheme()
-        lastAppliedConfiguration = store.loadConfiguration()
+        let configuration = store.loadConfiguration()
+        lastAppliedConfiguration = configuration
         applyNativeMenuBar()
         desktopMenuBarAutoHides = NativeMenuBar.desktopAutoHides
         workspaceState.start()
@@ -210,26 +213,29 @@ final class AppContainer: ObservableObject {
             self?.activeWindowOutline.pulseAfterSwitcherFocus(window)
         }
         workspaceState.onFocusRequest = { [weak self] in self?.activeWindowOutline.cancelPulse() }
-        activeWindowOutline.onWindowOrderingChanged = { [weak self] in self?.zoneTabs.refresh() }
+        activeWindowOutline.onWindowOrderingChanged = { [weak self] in self?.zoneTabs.requestGeometryRefresh() }
         zoneTabs.start()
         activeWindowOutline.start()
         activeWindowOutline.resynchronize(window: windowTracker.focusedWindow)
         activeWindowOutline.prewarm(windows: windowTracker.currentSpaceWindows)
         workspaceState.onWindowGeometryChanged = { [weak self] window in
             guard let self else { return }
-            self.zoneTabs.requestRefresh()
+            self.zoneTabs.requestGeometryRefresh()
             guard !self.windowController.isApplyingPlacement(to: window) else { return }
             self.activeWindowOutline.updateFrame(for: window)
         }
         windowController.onPlacementStarted = { [weak self] id, _, _ in
-            self?.windowMovementObserver.placementWillBegin(for: id)
-            self?.activeWindowOutline.placementStarted(for: id)
+            guard let self else { return }
+            self.windowMovementObserver.placementWillBegin(for: id)
+            self.activeWindowOutline.placementStarted(for: self.windowTracker.presentationID(for: id))
         }
         windowController.onPlacementSettled = { [weak self] id in
-            self?.activeWindowOutline.placementSettled(for: id)
+            guard let self else { return }
+            self.activeWindowOutline.placementSettled(for: self.windowTracker.presentationID(for: id))
         }
         windowController.onPlacementVerified = { [weak self] id, frame in
-            self?.activeWindowOutline.placementVerified(for: id, frame: frame)
+            guard let self else { return }
+            self.activeWindowOutline.placementVerified(for: self.windowTracker.presentationID(for: id), frame: frame)
         }
         hotkeys.start()
         hotkeys.onUserKeyDown = { [weak self] in self?.workspaceState.cancelPendingFocus() }
@@ -245,8 +251,10 @@ final class AppContainer: ObservableObject {
         windowMovementObserver.onTabPointerEvent = { [weak self] type, point in self?.zoneTabs.interaction.pointer(type, at: point) ?? false }
         windowMovementObserver.isTabInteractionActive = { [weak self] in self?.zoneTabs.interaction.isActive ?? false }
         windowMovementObserver.onWindowDragChanged = { [weak self] id in
-            self?.activeWindowOutline.windowDragChanged(id)
-            self?.zoneTabs.windowDragChanged(id)
+            guard let self else { return }
+            let presented = id.map { self.windowTracker.presentationID(for: $0) }
+            self.activeWindowOutline.windowDragChanged(presented)
+            self.zoneTabs.windowDragChanged(presented)
         }
         restoreEngine.onUndoChanged = { [weak self] in self?.windowManagementRevision &+= 1 }
         restoreEngine.onDisplaySetupSettled = { [weak self] in self?.applyNativeMenuBar() }
@@ -272,6 +280,7 @@ final class AppContainer: ObservableObject {
     func stop() {
         guard isStarted else { return }
         isStarted = false
+        performanceCapture.stop()
         if let terminationObserver { NotificationCenter.default.removeObserver(terminationObserver) }
         terminationObserver = nil
         if let observer = nativeMenuBarObserver {
@@ -496,7 +505,7 @@ final class AppContainer: ObservableObject {
     func rescanWindows() {
         guard store.readOnlyReason == nil else { return }
         let initialCount = windowTracker.rescan(reason: "user-requested") { [weak self] finalCount in
-            self?.windowScanStatus = "Scan complete: \(finalCount) windows found"
+            self?.windowScanStatus = finalCount == 1 ? "Scan complete: 1 window found" : "Scan complete: \(finalCount) windows found"
             self?.refreshMenuStatus()
         }
         windowScanStatus = "Scanning windows… \(initialCount) found so far"

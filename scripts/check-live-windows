@@ -1,0 +1,54 @@
+#!/bin/zsh
+set -euo pipefail
+
+cd "${0:A:h:h}"
+identity="${ZONAL_TEST_SIGN_IDENTITY:?Set ZONAL_TEST_SIGN_IDENTITY to an Apple Development signing identity}"
+# Launch Services can omit bundles in temporary directories, which leaves
+# System Settings unable to show or update their Accessibility entry.
+derived="${ZONAL_TEST_DERIVED_DATA:-$HOME/Library/Developer/Xcode/DerivedData/Zonal-Signed-Validation}"
+typeset -a build
+build=(xcodebuild -project Zonal.xcodeproj -scheme Zonal -destination "platform=macOS,arch=$(uname -m)"
+       -derivedDataPath "$derived" CODE_SIGN_IDENTITY="$identity" ONLY_ACTIVE_ARCH=YES)
+case "${1:-}" in
+  --request-permissions)
+    TEST_RUNNER_ZONAL_REQUEST_TEST_PERMISSIONS=1 "${build[@]}" test \
+      -only-testing:ZonalTests/WindowObservationTests/testRequestLiveTestPermissions
+    ;;
+  --compat)
+    if [[ -z "${ZONAL_COMPAT_CHROME:-}" || ! -d "$ZONAL_COMPAT_CHROME" ]]; then
+      print -u2 "Set ZONAL_COMPAT_CHROME to Google Chrome for Testing.app"; exit 2
+    fi
+    TEST_RUNNER_ZONAL_COMPAT_CHROME="$ZONAL_COMPAT_CHROME" TEST_RUNNER_ZONAL_COMPAT_TEXTEDIT=1 \
+      "${build[@]}" test -only-testing:ZonalTests/WindowCompatibilityTests
+    ;;
+  ""|--stress|--soak)
+    mode=""
+    test=WindowObservationTests/testLiveCrossApplicationPlacementAndFocus
+    if [[ -n "${1:-}" ]]; then
+      test=WindowStabilityTests/testLiveWindowStability
+      mode=stress
+      if [[ "$1" == --soak ]]; then
+        mode="${2:-86400}"
+        if [[ "$mode" != <1-259200> ]]; then
+          print -u2 "Soak duration must be 1–259200 seconds"; exit 2
+        fi
+      fi
+    fi
+    fixture=$(mktemp -d "${TMPDIR:-/tmp}/zonal-window-test.XXXXXXXX")
+    trap 'rm -rf -- "$fixture"' EXIT
+    contents="$fixture/WindowFixture.app/Contents"
+    mkdir -p "$contents/MacOS"
+    cat > "$contents/Info.plist" <<'PLIST'
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>WindowFixture</string>
+<key>CFBundleIdentifier</key><string>com.sebmarste.zonal.window-fixture</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+</dict></plist>
+PLIST
+    xcrun swiftc scripts/WindowFixture.swift -o "$contents/MacOS/WindowFixture"
+    codesign --force --sign - "$fixture/WindowFixture.app"
+    TEST_RUNNER_ZONAL_WINDOW_FIXTURE="$fixture/WindowFixture.app" TEST_RUNNER_ZONAL_STABILITY_MODE="$mode" \
+      "${build[@]}" test -test-timeouts-enabled NO -only-testing:ZonalTests/"$test"
+    ;;
+  *) print -u2 "Usage: scripts/check-live-windows [--request-permissions|--compat|--stress|--soak [seconds]]"; exit 2 ;;
+esac

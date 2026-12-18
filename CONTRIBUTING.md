@@ -101,8 +101,65 @@ Diagnostics include tab refresh, content-update, and actual hosting-layout count
 unchanged tabs should not accumulate layout passes. Short samples cannot prove
 absence of long-term leaks or measure total system/GPU energy.
 
-For an opt-in compositing preview in a graphical session with screen-capture
-permission:
+To check cross-application placement and focus, use the same Apple Development
+signing identity and Derived Data directory on each run. The two commands
+below request macOS permissions and run the test separately.
+
+```sh
+export ZONAL_TEST_SIGN_IDENTITY="<Apple Development certificate SHA-1>"
+./scripts/check-live-windows --request-permissions
+./scripts/check-live-windows
+```
+
+Approve Accessibility and Input Monitoring for the signed Debug copy only.
+Finder may show both copies as **Zonal**. The test host is in
+`~/Library/Developer/Xcode/DerivedData/Zonal-Signed-Validation/Build/Products/Debug/Zonal.app` unless
+`ZONAL_TEST_DERIVED_DATA` overrides the build directory. These permissions
+are system-wide. You can revoke them after testing. The test launches a
+temporary helper, matches its two same-title windows by process and Quartz ID,
+then verifies placement and focus. It also reads the helper's status menu
+and verifies that AppKit starts tracking only after an explicit AX action.
+The fixture changes a command and its checkmark in `menuNeedsUpdate`. Once
+the app exposes the change, selecting the old row must fail.
+It checks the Input Monitoring grant without recording input. The ordinary
+suite never requests permission.
+
+For stabilization on a dedicated Mac desktop, use the same signed host.
+Run the interactive checks before the long background check.
+
+```sh
+./scripts/check-live-windows --stress
+ZONAL_COMPAT_CHROME="/path/to/Google Chrome for Testing.app" ./scripts/check-live-windows --compat
+./scripts/check-live-windows --soak 86400
+```
+
+The stress check repeats 10-, 30- and 100-window placements three times
+each. It cycles focus in the 10-window helper and briefly suspends that
+helper once to check discovery backoff and recovery. The compatibility
+check opens a local page in a temporary Chrome for Testing profile and a
+temporary TextEdit document. It skips TextEdit if already running. Both
+checks can change the foreground application.
+
+The soak keeps the signed XCTest host running. Each minute it exercises
+100 simulated placements with ten dropped first writes. While unlocked it
+also starts a new helper with ten noninteractive windows below the desktop,
+registers an observer, verifies placement and releases the helper. Count
+only `live=true` samples toward real window coverage.
+It never starts Zonal's global shortcuts or automatic window management.
+Use `--soak 10` for a short pilot. Durations below two minutes use a
+three-second interval. Save the output and check the `ZONAL_BATCH`,
+`ZONAL_SOAK` and `ZONAL_SOAK_DONE` lines along with the XCTest result.
+CPU seconds and resident bytes refer to the host. A gap in timestamps
+means the interval has no coverage. Keep the Mac signed in and avoid
+rebuilding that host during the run.
+
+Keep the signed host outside temporary folders so that Launch Services can
+find it. If macOS reports a mismatched code requirement after switching
+from ad-hoc signing, quit the development copy. To discard just its old
+Accessibility decision, run `tccutil reset Accessibility com.sebmarste.zonal.dev`
+and request permission again. This requires another local approval.
+
+For an opt-in compositing preview in a graphical session, run
 
 ```sh
 TEST_RUNNER_ZONAL_LIVE_OVERLAY_CHECK=1 xcodebuild \
@@ -134,9 +191,10 @@ TEST_RUNNER_ZONAL_LIVE_TAB_PROTOTYPE_CHECK=1 xcodebuild \
 ```
 
 Add `TEST_RUNNER_ZONAL_TAB_SCREENSHOTS=1` to export renderings and illustrations
-to `/tmp/zonal-tab-prototypes-rendering`. Native screenshot capture is a separate
-opt-in test requiring screen-capture permission; unavailable capture does not
-mark the ordering test as skipped. Clear-corner and shadow-boundary assertions
+to `/tmp/zonal-tab-prototypes-rendering`. The live fixtures use ScreenCaptureKit
+to capture only their own windows, without requesting access to the desktop.
+The installed app still needs Screen Recording to mirror other apps' artwork.
+Clear-corner and shadow-boundary assertions
 always run in the normal suite without writing preview files.
 
 The deterministic suite also exercises placement cancellation, superseding queued
@@ -168,10 +226,38 @@ and undo. `WorkspaceStateService` supplies reconciled projections to switchers,
 tabs, diagnostics and automation. Settings pages edit one shared draft.
 See [AGENTS.md](AGENTS.md) for the identity, persistence and compositing invariants.
 
+### Keeping tabs and menu items stable
+
+- `ZoneTabSnapshot` projects the layout. `ZoneTabOrdering` and
+  `ZoneTabMenuBarGeometry` decide which panels and input gaps are safe.
+  `ZoneTabPanel` hosts `ZoneTabStripView` and `ZoneTabInteraction` handles presses.
+  Keep the 40 ms pointer check when tabs share the native row. A standalone
+  mirror checks every 120 ms and has no input gaps to yield.
+- `NativeMenuDiscovery` finds slots. `NativeMenuCapture` can prepare transparent
+  crops before asking for screen regions. Always compare identities and frames
+  again after capture. `NativeMenuContinuity` owns the four-second reveal hold,
+  five-second expiry, removal confirmation and clock palette hysteresis.
+  An unchanged visible inventory backs off from 400 ms to 1.6 s. Keep
+  confirmation reads fast and invalidate in-flight captures on Space changes.
+  Run the continuity and pixel tests before changing these timings.
+- `NativeMenuActions` reads menus only on user intent. Reading AX children can
+  trigger work in another app. Avoid probing menus to populate diagnostics.
+  The action path must recheck the exact row, including its mark, before selection.
+  Retry only explicit unsupported errors. Treat `.notImplemented` and
+  `.cannotComplete` as uncertain outcomes.
+- A scan must reserve known and direct identities before resolving heuristics.
+  During the scan, owners with newer events keep their current state, including
+  absence counts. Only those owners need another pass. A burst of metadata
+  changes can queue one follow-up per element.
+- If an Enhanced UI restore cannot be confirmed after the immediate attempts,
+  the same per-app placement queue retries after 250 ms, 1 s and 4 s. Check
+  `pendingEnhancedUI` in scheduler diagnostics for unresolved overrides.
+
 Some macOS integration uses dynamically resolved private APIs:
 
 | Adapter | Purpose and fallback |
 | --- | --- |
+| SkyLight menu bar auto-hide and reveal | Apply profile settings or reveal one verified display for a menu read. Preserve system preferences if unavailable and direct the user to the original item when necessary. |
 | `AXEnhancedUserInterface` | Temporarily suppress animated frame writes, restoring the enabled state; unavailable/disabled modes are unchanged |
 | `_AXUIElementGetWindow` | Exact AX-to-Quartz identity; otherwise require a unique metadata match |
 | SkyLight notifications and transactions | Decoration ordering; fall back to public ordering and polling |

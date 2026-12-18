@@ -1,6 +1,90 @@
 import AppKit
 import Darwin
 
+/// A temporary, display-specific reveal. It never writes the desktop or fullscreen
+/// preferences owned by NativeMenuBar. An existing override belongs to someone else.
+@MainActor
+final class NativeMenuReveal {
+    struct Access {
+        var read: (CGDirectDisplayID) -> Bool?
+        var set: (CGDirectDisplayID, Bool) -> Bool
+
+        static func live() -> Access? {
+            typealias Connection = @convention(c) () -> Int32
+            typealias GetVisibility = @convention(c) (Int32, CGDirectDisplayID) -> Bool
+            typealias SetVisibility = @convention(c) (Int32, CGDirectDisplayID, Bool) -> CGError
+            // Resolve the pair together. Without readback there is no way to
+            // distinguish our override from an existing one.
+            guard #available(macOS 27, *),
+                  let library = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY | RTLD_LOCAL)
+            else { return nil }
+            guard let connection = dlsym(library, "SLSMainConnectionID"),
+                  let getter = dlsym(library, "SLSGetMenuBarVisibilityOverrideOnDisplay"),
+                  let setter = dlsym(library, "SLSSetMenuBarVisibilityOverrideOnDisplay") else {
+                dlclose(library)
+                return nil
+            }
+            // The singleton keeps the library loaded while these functions are callable.
+            let client = unsafeBitCast(connection, to: Connection.self)()
+            guard client != 0 else { dlclose(library); return nil }
+            let read = unsafeBitCast(getter, to: GetVisibility.self)
+            let set = unsafeBitCast(setter, to: SetVisibility.self)
+            return Access(read: { read(client, $0) }, set: { set(client, $0, $1) == .success })
+        }
+    }
+
+    private static let system = Access.live()
+    private let access: Access?
+    private let displays: () -> [DisplaySnapshot.Display]
+    private var owned: DisplaySnapshot.Display?
+    private var timeout: Task<Void, Never>?
+
+    init(access: Access? = NativeMenuReveal.system,
+         displays: @escaping () -> [DisplaySnapshot.Display] = { MacDisplaySnapshotProvider().currentSnapshot().displays }) {
+        self.access = access
+        self.displays = displays
+    }
+
+    func begin(on frame: CGRect) -> Bool {
+        guard let access, owned == nil else { return false }
+        let matches = displays().filter { $0.frame == frame }
+        guard matches.count == 1, let screen = matches.first, screen.menuBarAutoHides == true,
+              screen.id != 0, !screen.persistentID.isEmpty, access.read(screen.id) == false else { return false }
+        guard access.set(screen.id, true) else { return false }
+        owned = screen
+        guard access.read(screen.id) == true else { end(); return false }
+        scheduleRelease(after: .seconds(3), retry: true)
+        return true
+    }
+
+    private func scheduleRelease(after delay: Duration, retry: Bool) {
+        timeout?.cancel()
+        timeout = Task { [self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            end(retry: retry)
+        }
+    }
+
+    func end(retry: Bool = true) {
+        timeout?.cancel()
+        timeout = nil
+        guard let access, let screen = owned else { return }
+        // Never clear a recycled display ID or reapply an override the user cleared.
+        guard displays().contains(where: { $0.id == screen.id && $0.persistentID == screen.persistentID }) else {
+            owned = nil
+            return
+        }
+        if access.read(screen.id) == true { _ = access.set(screen.id, false) }
+        if access.read(screen.id) == false {
+            owned = nil
+        } else if retry {
+            scheduleRelease(after: .milliseconds(150), retry: false)
+        } else {
+            ZonalPerformance.shared.record("menu.revealRestoreFailed")
+        }
+    }
+}
+
 @MainActor
 final class NativeMenuBar {
     struct Preferences: Codable, Equatable {

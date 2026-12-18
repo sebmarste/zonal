@@ -15,7 +15,8 @@ struct SettingsView: View {
     @State var selectedSection: SettingsSection = .general
     @State var selectedHotkeyID: UUID?
     @State var draggedZoneID: ZoneID?
-    @State var draggedProfileID: String?
+    @State var profileRenameDraft: String?
+    @State var showProfileDisplaySetups = false
     @State var captureDraft: DisplayCaptureDraft?
     @State var profileApplyPreview: ProfileTransitionPreview?
     @State var bugReport: String?
@@ -81,7 +82,9 @@ struct SettingsView: View {
         }
         .onChange(of: selectedProfileID) { _, _ in syncSelectedZoneToSelectedProfile() }
         .onChange(of: selectedSection) { _, section in
-            if section == .profiles { selectActiveProfile() }
+            if section == .profiles {
+                selectActiveProfile()
+            }
         }
         .sheet(item: $captureDraft) { draft in
             DisplayCaptureSheet(
@@ -223,9 +226,7 @@ struct SettingsView: View {
                 zonesSection
             }
         case .profiles:
-            settingsPane(title: "Profiles") {
-                profilesSection
-            }
+            profilesSection
         case .shortcuts:
             settingsPane(title: "Switching & Shortcuts") {
                 switchingSection

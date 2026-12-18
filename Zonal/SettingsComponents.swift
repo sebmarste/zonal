@@ -363,146 +363,29 @@ struct ZoneCard: View {
     }
 }
 
-struct FrameBorderControl: View {
-    @Binding var width: Double
+struct SettingsPointField: View {
+    @Binding var value: Double
+    var range: ClosedRange<Double>
+    var title: String
     var commit: () -> Void
 
     var body: some View {
-        HStack {
-            Slider(value: $width, in: ZoneTabMetrics.borderWidthRange, step: 1,
-                   onEditingChanged: { if !$0 { commit() } }) {
-                Text("Frame border width")
-            }
-            Text("\(Int(width)) pt")
-                .monospacedDigit()
-                .frame(width: 48, alignment: .trailing)
+        HStack(spacing: 4) {
+            TextField("", value: Binding(get: { value }, set: { updated in
+                guard updated.isFinite else { return }
+                let clamped = min(range.upperBound, max(range.lowerBound, updated.rounded()))
+                guard value != clamped else { return }
+                value = clamped
+                commit()
+            }), format: .number.precision(.fractionLength(0)))
+            .labelsHidden()
+            .accessibilityLabel(title)
+            .multilineTextAlignment(.trailing)
+            .monospacedDigit()
+            .frame(width: 50)
+            Text("pt").foregroundStyle(.secondary)
         }
-    }
-}
-
-struct ZonePeekControls: View {
-    @Binding var width: Double
-    @Binding var direction: ZonePeekDirection
-    var commit: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Picker("Peek edge", selection: Binding(get: { direction }, set: { direction = $0; commit() })) {
-                ForEach(ZonePeekDirection.allCases) { direction in
-                    Text(direction.title).tag(direction)
-                }
-            }
-            HStack {
-                Slider(value: $width, in: 8...160, step: 4, onEditingChanged: { if !$0 { commit() } }) {
-                    Text("Peek offset")
-                }
-                Text("\(Int(width)) pt")
-                    .monospacedDigit()
-                    .frame(width: 48, alignment: .trailing)
-            }
-        }
-    }
-}
-
-struct ProfileListRow: View {
-    var profileID: String
-    @Binding var name: String
-    var isSelected: Bool
-    var isMatched: Bool
-    var isLastApplied: Bool
-    var displaySetups: [DisplaySetupBinding]
-    var canDelete: Bool
-    var selectAction: () -> Void
-    var moveBefore: (String) -> Void
-    @Binding var draggedProfileID: String?
-    var bindDisplaysAction: () -> Void
-    var removeSetupAction: (DisplaySetupBinding) -> Void
-    var activateAction: () -> Void
-    var deleteAction: () -> Void
-
-    @FocusState private var isNameFocused: Bool
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "line.3.horizontal")
-                .foregroundStyle(.secondary)
-                .help("Drag to reorder")
-            VStack(alignment: .leading, spacing: 3) {
-                TextField("Profile", text: $name)
-                    .textFieldStyle(.plain)
-                    .font(.body.weight(.semibold))
-                    .focused($isNameFocused)
-                    .onChange(of: isNameFocused) { _, focused in
-                        if focused { selectAction() }
-                    }
-                if displaySetups.isEmpty {
-                    Text("No captured display setup")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                ForEach(displaySetups) { setup in
-                    HStack(spacing: 4) {
-                        Text(setup.name)
-                            .foregroundStyle(.secondary)
-                        Button(role: .destructive, action: { removeSetupAction(setup) }) {
-                            Label("Remove \(setup.name) from \(name)", systemImage: "trash")
-                                .labelStyle(.iconOnly)
-                                .frame(width: 22, height: 20)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Remove \(setup.name) from \(name)")
-                    }
-                    .font(.caption)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-
-            Button(action: bindDisplaysAction) {
-                Label("Use Current Display Setup…", systemImage: "display.2")
-            }
-            .buttonStyle(.bordered)
-
-            if isMatched {
-                Label("Matched now", systemImage: "checkmark.circle.fill")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.green)
-                    .labelStyle(.titleAndIcon)
-            } else if isLastApplied {
-                Label("Last applied", systemImage: "clock.arrow.circlepath")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                    .labelStyle(.titleAndIcon)
-            }
-            Button("Apply now", action: activateAction)
-                .buttonStyle(.link)
-                .help("Apply this window layout. The desktop menu bar follows the display-matched profile.")
-            Button(role: .destructive, action: deleteAction) {
-                Label("Delete profile \(name)", systemImage: "trash")
-                    .labelStyle(.iconOnly)
-            }
-            .buttonStyle(.borderless)
-            .help("Delete profile \(name)")
-            .disabled(!canDelete)
-        }
-        .padding(10)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(isSelected ? 0.72 : 0.48), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(isSelected ? Color.accentColor.opacity(0.28) : Color.primary.opacity(0.08), lineWidth: 1)
-        }
-        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .onTapGesture(perform: selectAction)
-        .onDrag {
-            draggedProfileID = profileID
-            return NSItemProvider(object: profileID as NSString)
-        }
-        .onDrop(of: [.text], isTargeted: nil) { _ in
-            guard let draggedProfileID else { return false }
-            moveBefore(draggedProfileID)
-            self.draggedProfileID = nil
-            return true
-        }
+        .fixedSize()
     }
 }
 

@@ -1394,16 +1394,16 @@ final class RestoreEngine {
         var pendingPlacements = plan.moves.count
         var verifiedMoves = 0
         var failedMoves = 0
-        for move in plan.moves {
+        let placements = plan.moves.compactMap { move -> WindowController.Placement? in
             guard let window = windowByID[move.windowID] else {
                 pendingPlacements -= 1
                 skipped += 1
-                continue
+                return nil
             }
-            windowController.move(
-                window,
-                to: move.targetFrame,
-                in: move.containerFrame,
+            return WindowController.Placement(
+                window: window,
+                target: move.targetFrame,
+                container: move.containerFrame,
                 reason: .restore
             ) { [weak self] outcome in
                 guard let self else { return }
@@ -1444,6 +1444,7 @@ final class RestoreEngine {
                 )
             }
         }
+        windowController.move(placements)
         if pendingPlacements == 0 && !didFinish {
             didFinish = true
             finishRestore(
