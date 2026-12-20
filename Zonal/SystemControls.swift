@@ -12,6 +12,15 @@ struct SystemControlSettings: Codable, Equatable {
     var isEnabled = false
     var items: [SystemControlItem] = SystemControlItem.allCases
 
+    func shows(_ item: SystemControlItem) -> Bool {
+        isEnabled && items.contains(item)
+    }
+
+    mutating func setShown(_ item: SystemControlItem, _ shown: Bool) {
+        items = SystemControlItem.allCases.filter { $0 == item ? shown : shows($0) }
+        isEnabled = !items.isEmpty
+    }
+
     func visibleItems(hasBattery: Bool) -> [SystemControlItem] {
         guard isEnabled else { return [] }
         return SystemControlItem.allCases.filter { items.contains($0) && ($0 != .battery || hasBattery) }
@@ -68,8 +77,12 @@ enum SystemControlItem: String, Codable, CaseIterable, Identifiable, Sendable {
 }
 
 struct SystemControlLayout: Equatable {
+    static let overflowWidth: CGFloat = 26
     var direct: [SystemControlItem]
     var overflow: [SystemControlItem]
+    var width: CGFloat {
+        direct.reduce(overflow.isEmpty ? 0 : Self.overflowWidth) { $0 + $1.controlWidth }
+    }
 
     init(items: [SystemControlItem], availableWidth: CGFloat, vertical: Bool) {
         direct = []; overflow = items
@@ -82,7 +95,7 @@ struct SystemControlLayout: Equatable {
         // Reserve only an overflow button; there is no separate Zonal button.
         for item in items {
             let next = direct + [item]
-            guard width(next) + 26 <= budget else { break }
+            guard width(next) + Self.overflowWidth <= budget else { break }
             direct = next
         }
         overflow = Array(items.dropFirst(direct.count))
@@ -264,6 +277,7 @@ enum SystemAudio {
 @MainActor
 final class SystemControlMonitor: ObservableObject {
     static let shared = SystemControlMonitor()
+    nonisolated static let hasInternalBattery = readBattery() != nil
     @Published private(set) var battery: SystemBattery?
     @Published private(set) var network = "Checking connection…"
     @Published private(set) var volume: Float?
@@ -388,51 +402,59 @@ final class SystemControlMonitor: ObservableObject {
     }
 }
 
-@MainActor
-enum NativeMenuBarAccess {
-    static func reveal() {
-        // Use the user's native menu-focus shortcut without changing global auto-hide preferences.
-        for down in [true, false] {
-            let event = CGEvent(keyboardEventSource: nil, virtualKey: 120, keyDown: down)
-            event?.flags = .maskControl
-            event?.post(tap: .cghidEventTap)
-        }
-    }
-}
-
 struct SystemControlStrip: View {
-    var settings: SystemControlSettings
+    var items: [SystemControlItem]
     var availableWidth: CGFloat
     var vertical: Bool
+    var nativeArtwork: [SystemControlItem: NativeMenuMirrorItem]?
+    var overflowDate: Date?
     @ObservedObject private var monitor = SystemControlMonitor.shared
+    @Environment(\.zoneTabMenuBarGap) private var menuBarGap
 
     var body: some View {
-        let layout = SystemControlLayout(items: settings.visibleItems(hasBattery: monitor.battery != nil), availableWidth: availableWidth, vertical: vertical)
+        let layout = nativeArtwork == nil ? SystemControlLayout(items: items, availableWidth: availableWidth,
+                                                                vertical: vertical || overflowDate != nil) : nil
         HStack(spacing: 0) {
-            ForEach(layout.direct) { item in
+            ForEach(layout?.direct ?? items) { item in
+                let artwork = nativeArtwork?[item]
                 SystemControlButton(symbol: monitor.symbol(for: item), label: item.title,
-                    battery: item == .battery ? monitor.battery : nil, width: item.controlWidth,
-                    tooltip: item == .network ? monitor.network : item == .battery ? "Battery \(monitor.battery?.percent ?? 0)%" : item.title,
-                    items: [item])
+                    battery: item == .battery ? monitor.battery : nil,
+                    width: nativeArtwork == nil ? item.controlWidth : Self.mirroredWidth(for: item, artwork: artwork, monitor: monitor),
+                    tooltip: item == .network ? monitor.network
+                        : item == .battery ? monitor.battery.map { "Battery \($0.percent)%" } ?? "Battery status unavailable"
+                        : item.title,
+                    items: [item], nativeArtwork: artwork)
+                    .modifier(ZoneTabMenuGapVisibility(gap: menuBarGap))
             }
-            if !layout.overflow.isEmpty {
-                SystemControlButton(symbol: "ellipsis", label: "More system controls", battery: nil, width: 26,
-                                    tooltip: "More system controls", items: layout.overflow)
+            if let layout, !layout.overflow.isEmpty || overflowDate != nil {
+                SystemControlButton(symbol: "ellipsis", label: "More system controls", battery: nil, width: SystemControlLayout.overflowWidth,
+                                    tooltip: "More system controls", items: layout.overflow, overflowDate: overflowDate)
+                    .modifier(ZoneTabMenuGapVisibility(gap: menuBarGap))
             }
         }
         .fixedSize()
         .onAppear { monitor.start() }
         .onDisappear { monitor.stop() }
     }
+
+    static func mirroredWidth(for item: SystemControlItem, artwork: NativeMenuMirrorItem?, monitor: SystemControlMonitor) -> CGFloat {
+        max(ZoneTabLayout.menuBarRowHeight, artwork?.buttonWidth
+            ?? SystemControlImages.statusImage(symbol: monitor.symbol(for: item), battery: item == .battery ? monitor.battery : nil)?.size.width
+            ?? item.controlWidth)
+    }
 }
 
-private struct SystemControlButton: NSViewRepresentable {
+struct SystemControlButton: NSViewRepresentable {
+    @Environment(\.nativeMenuPalette) private var palette
     var symbol: String
     var label: String
     var battery: SystemBattery?
     var width: CGFloat
     var tooltip: String
     var items: [SystemControlItem]
+    var nativeArtwork: NativeMenuMirrorItem? = nil
+    var mirroredOverflow: [(label: String, activate: (CGRect) -> Void)] = []
+    var overflowDate: Date?
 
     func makeNSView(context: Context) -> SystemControlNativeButton {
         let button = SystemControlNativeButton()
@@ -443,27 +465,30 @@ private struct SystemControlButton: NSViewRepresentable {
         button.font = SystemControlImages.font
         button.contentTintColor = .labelColor
         button.bezelStyle = .regularSquare
+        button.clipsToBounds = true
         return button
     }
     func updateNSView(_ button: SystemControlNativeButton, context: Context) {
-        if let battery { button.image = SystemControlImages.battery(battery) }
-        else {
-            button.image = symbol == "bluetooth" ? SystemControlImages.bluetooth : SystemControlImages.symbol(symbol)
+        if nativeArtwork == nil {
+            button.image = SystemControlImages.statusImage(symbol: symbol, battery: battery)
         }
+        button.updateArtwork(nativeArtwork, palette: palette)
         button.title = ""
         button.imagePosition = .imageOnly
         button.setAccessibilityValue(battery.map { "\($0.percent)%" } ?? "")
         button.items = items
+        button.mirroredOverflow = mirroredOverflow
+        button.overflowDate = overflowDate
         button.toolTip = tooltip
         button.setAccessibilityLabel(label)
         button.setAccessibilityIdentifier("main-stack-control-" + label)
     }
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: SystemControlNativeButton, context: Context) -> CGSize? {
-        CGSize(width: width, height: 24)
+        CGSize(width: width, height: ZoneTabLayout.menuBarRowHeight)
     }
 }
 
-final class SystemControlNativeButton: NSButton {
+class MenuBarArtworkButton: NSButton {
     // Fractional native view origins soften the entire layer, even when its glyph drawing is pixel-aligned.
     override var frame: NSRect {
         get { super.frame }
@@ -487,12 +512,33 @@ final class SystemControlNativeButton: NSButton {
         super.viewDidChangeBackingProperties()
         frame = frame
     }
-    var items: [SystemControlItem] = []
+    private(set) var displayedGlyph: CGImage?
+    private var displayedGlyphSize: CGSize?
+    var usesNativeArtwork: Bool { displayedGlyph != nil }
+
+    func updateArtwork(_ item: NativeMenuMirrorItem?, palette: NativeMenuPalette?) {
+        let glyph = item?.glyph
+        if let item, image == nil || displayedGlyph !== glyph?.image || displayedGlyphSize != glyph?.size {
+            image = item.icon()
+        }
+        displayedGlyph = glyph?.image
+        displayedGlyphSize = glyph?.size
+        let tint = item == nil || image?.isTemplate == true ? palette?.foreground ?? .labelColor : nil
+        if contentTintColor != tint { contentTintColor = tint }
+    }
+
     override var acceptsFirstResponder: Bool { false }
     override var needsPanelToBecomeKey: Bool { false }
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func shouldDelayWindowOrdering(for event: NSEvent) -> Bool { true }
+}
+
+final class SystemControlNativeButton: MenuBarArtworkButton {
+    var items: [SystemControlItem] = []
+    var mirroredOverflow: [(label: String, activate: (CGRect) -> Void)] = []
+    var overflowDate: Date?
+
     @discardableResult
     func openPanel(selected: SystemControlItem? = nil) -> Bool {
         NSApp.preventWindowOrdering()
@@ -501,14 +547,54 @@ final class SystemControlNativeButton: NSButton {
         SystemControlPanels.shared.toggle(items: items, selected: selected, anchor: anchor)
         return true
     }
-    override func mouseDown(with event: NSEvent) { _ = openPanel() }
-    override func rightMouseDown(with event: NSEvent) { _ = openPanel() }
-    override func accessibilityPerformPress() -> Bool { openPanel() }
+    override func mouseDown(with event: NSEvent) { _ = accessibilityPerformPress() }
+    override func rightMouseDown(with event: NSEvent) { _ = accessibilityPerformPress() }
+    override func accessibilityPerformPress() -> Bool {
+        guard !mirroredOverflow.isEmpty || overflowDate != nil else { return openPanel() }
+        guard let window else { return false }
+        let anchor = window.convertToScreen(convert(bounds, to: nil))
+        let menu = NSMenu()
+        if let overflowDate {
+            menu.addItem(withTitle: ZoneTabClockLabel.text(for: overflowDate), action: nil, keyEquivalent: "")
+            if !items.isEmpty || !mirroredOverflow.isEmpty { menu.addItem(.separator()) }
+        }
+        for item in items {
+            menu.addItem(StatusOverflowMenuItem(title: item.title) { [weak self] in
+                _ = self?.openPanel(selected: item)
+            })
+        }
+        if !items.isEmpty && !mirroredOverflow.isEmpty { menu.addItem(.separator()) }
+        for item in mirroredOverflow {
+            menu.addItem(StatusOverflowMenuItem(title: item.label) { item.activate(anchor) })
+        }
+        ZoneTabMenuPresentation.popUp(menu, at: CGPoint(x: anchor.minX, y: anchor.minY))
+        return true
+    }
+}
+
+final class StatusOverflowMenuItem: NSMenuItem {
+    let activate: () -> Void
+
+    init(title: String, activate: @escaping () -> Void) {
+        self.activate = activate
+        super.init(title: title, action: #selector(choose), keyEquivalent: "")
+        target = self
+    }
+
+    @available(*, unavailable)
+    required init(coder: NSCoder) { fatalError() }
+
+    @objc private func choose() { activate() }
 }
 
 @MainActor
 enum SystemControlImages {
     static let font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+
+    static func statusImage(symbol: String, battery status: SystemBattery? = nil) -> NSImage? {
+        if let status { return battery(status) }
+        return symbol == "bluetooth" ? bluetooth : Self.symbol(symbol)
+    }
 
     static func symbol(_ name: String) -> NSImage? {
         if name == "ethernet" { return ethernet }

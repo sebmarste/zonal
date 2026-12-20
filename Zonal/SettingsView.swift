@@ -15,7 +15,8 @@ struct SettingsView: View {
     @State var selectedSection: SettingsSection = .general
     @State var selectedHotkeyID: UUID?
     @State var draggedZoneID: ZoneID?
-    @State var draggedProfileID: String?
+    @State var profileRenameDraft: String?
+    @State var showProfileDisplaySetups = false
     @State var captureDraft: DisplayCaptureDraft?
     @State var profileApplyPreview: ProfileTransitionPreview?
     @State var bugReport: String?
@@ -28,19 +29,21 @@ struct SettingsView: View {
     let store: PersistenceStore
     let profileManager: ProfileManager
 
-    init(store: PersistenceStore, initialSection: SettingsSection = .general, onPendingEditsChanged: @escaping (Bool) -> Void = { _ in }) {
+    init(store: PersistenceStore, initialSection: SettingsSection = .general,
+         displayProvider: any DisplaySnapshotProviding = MacDisplaySnapshotProvider(),
+         onPendingEditsChanged: @escaping (Bool) -> Void = { _ in }) {
         self.onPendingEditsChanged = onPendingEditsChanged
         self.store = store
         _selectedSection = State(initialValue: initialSection)
-        self.profileManager = ProfileManager(store: store)
+        let profileManager = ProfileManager(store: store, displayProvider: displayProvider)
+        self.profileManager = profileManager
         let configuration = store.loadConfiguration()
-        let selectedProfileID = configuration.activeProfileID ?? configuration.profiles.first?.id
-        let selectedProfile = configuration.profiles.first { $0.id == selectedProfileID } ?? configuration.profiles.first
+        let selectedProfile = profileManager.selectedProfile(for: profileManager.currentSnapshot())
         _configuration = State(initialValue: configuration)
         _baselineConfiguration = State(initialValue: configuration)
         _configurationSaveError = State(initialValue: store.readOnlyReason)
-        _selectedProfileID = State(initialValue: selectedProfileID)
-        _selectedZoneID = State(initialValue: selectedProfile?.mainZoneID ?? selectedProfile?.zones.first?.id)
+        _selectedProfileID = State(initialValue: selectedProfile.id)
+        _selectedZoneID = State(initialValue: selectedProfile.mainZoneID)
         _selectedHotkeyID = State(initialValue: configuration.hotkeys.first?.id)
         _showSetupAssistant = State(initialValue: configuration.setupVersion < 1 && store.readOnlyReason == nil)
     }
@@ -78,6 +81,11 @@ struct SettingsView: View {
             }
         }
         .onChange(of: selectedProfileID) { _, _ in syncSelectedZoneToSelectedProfile() }
+        .onChange(of: selectedSection) { _, section in
+            if section == .profiles {
+                selectActiveProfile()
+            }
+        }
         .sheet(item: $captureDraft) { draft in
             DisplayCaptureSheet(
                 snapshot: draft.snapshot,
@@ -215,13 +223,10 @@ struct SettingsView: View {
             }
         case .zones:
             settingsPane(title: "Zones") {
-                draggingSection
                 zonesSection
             }
         case .profiles:
-            settingsPane(title: "Profiles") {
-                profilesSection
-            }
+            profilesSection
         case .shortcuts:
             settingsPane(title: "Switching & Shortcuts") {
                 switchingSection

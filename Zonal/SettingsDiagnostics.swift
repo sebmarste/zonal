@@ -5,6 +5,7 @@ extension SettingsView {
     var diagnosticsSection: some View {
         VStack(spacing: 12) {
             Panel(maxHeight: false) { troubleshootingStatus }
+            Panel(maxHeight: false) { PerformanceTools(capture: appContainer.performanceCapture) }
             Panel(maxHeight: false) {
                 Text("Window tools").font(.headline)
                 HStack {
@@ -138,6 +139,42 @@ extension SettingsView {
                 Text("\(record.profileName) · \(record.date.formatted(date: .abbreviated, time: .shortened))")
                 Text("\(record.moved) moved · \(record.unchanged) unchanged · \(record.skipped) skipped · \(record.failed) failed")
                     .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+private struct PerformanceTools: View {
+    @ObservedObject var capture: PerformanceCapture
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Performance").font(.headline)
+            Text("Record timings while you reproduce a delay. The trace stays in memory and omits app names, window titles and document paths.")
+                .font(.caption).foregroundStyle(.secondary)
+            HStack {
+                if capture.secondsRemaining > 0 {
+                    Button("Stop Recording") { capture.stop() }
+                    Text("Recording · \(capture.secondsRemaining)s remaining").monospacedDigit()
+                } else {
+                    Button("Record for 15 Seconds") { capture.start() }
+                }
+                if let report = capture.report {
+                    Button("Copy Trace") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(report.text, forType: .string)
+                    }
+                    Button("Clear") { capture.clear() }
+                }
+            }
+            if let report = capture.report {
+                DisclosureGroup("Timing summary (\(report.count) events)") {
+                    Text(report.summary).font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if report.dropped > 0 {
+                    Text("Capture full. \(report.dropped) later events omitted.").font(.caption)
+                }
             }
         }
     }

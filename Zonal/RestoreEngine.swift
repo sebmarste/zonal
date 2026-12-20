@@ -301,6 +301,7 @@ final class RestoreEngine {
     private var undoStack: [WindowUndoTransaction] = []
     private var isUndoing = false
     var onUndoChanged: (() -> Void)?
+    var onDisplaySetupSettled: (() -> Void)?
     private var reflowZones = Set<ZoneID>()
     private var overlapReflowZones = Set<ZoneID>()
     private var reflowWork: DispatchWorkItem?
@@ -503,12 +504,17 @@ final class RestoreEngine {
             return
         }
         // macOS emits frame changes before our delayed restore can verify placement.
-        let generation = workspaceState.beginDisplayTransition()
+        settleDisplayChange(generation: workspaceState.beginDisplayTransition())
+    }
+
+    private func settleDisplayChange(generation: UUID) {
         if store.loadConfiguration().behavior.allows(.displayChange) {
             scheduleRestore(trigger: .displayChange)
         } else {
             windowTracker.rescan(reason: "display-change-without-restore") { [weak self] _ in
-                self?.workspaceState.finishDisplayTransition(generation: generation)
+                guard let self, self.workspaceState.displayTransitionGeneration == generation else { return }
+                self.onDisplaySetupSettled?()
+                self.finishDisplayTransition(generation: generation)
             }
         }
     }
@@ -577,6 +583,7 @@ final class RestoreEngine {
         case .ready:
             sessionDisplayWorkItem?.cancel()
             sessionDisplayWorkItem = nil
+            onDisplaySetupSettled?()
             windowTracker.reconcile { [weak self] in
                 guard let self, self.workspaceState.beginSessionRestore() else { return }
                 self.applyRestore(trigger: .systemResume)
@@ -1183,6 +1190,7 @@ final class RestoreEngine {
         applicationBundleIdentifiers: Set<String>? = nil
     ) {
         let displayGeneration = workspaceState.displayTransitionGeneration
+        if displayGeneration != nil { onDisplaySetupSettled?() }
         guard store.loadConfiguration().behavior.allows(trigger) else {
             finishDisplayTransition(generation: displayGeneration)
             if trigger == .systemResume { finishSessionRecovery() }
@@ -1386,16 +1394,16 @@ final class RestoreEngine {
         var pendingPlacements = plan.moves.count
         var verifiedMoves = 0
         var failedMoves = 0
-        for move in plan.moves {
+        let placements = plan.moves.compactMap { move -> WindowController.Placement? in
             guard let window = windowByID[move.windowID] else {
                 pendingPlacements -= 1
                 skipped += 1
-                continue
+                return nil
             }
-            windowController.move(
-                window,
-                to: move.targetFrame,
-                in: move.containerFrame,
+            return WindowController.Placement(
+                window: window,
+                target: move.targetFrame,
+                container: move.containerFrame,
                 reason: .restore
             ) { [weak self] outcome in
                 guard let self else { return }
@@ -1436,6 +1444,7 @@ final class RestoreEngine {
                 )
             }
         }
+        windowController.move(placements)
         if pendingPlacements == 0 && !didFinish {
             didFinish = true
             finishRestore(
@@ -1510,7 +1519,7 @@ final class RestoreEngine {
     }
 
     private func finishDisplayTransition(generation: UUID?) {
-        guard let generation else { return }
+        guard let generation, workspaceState.displayTransitionGeneration == generation else { return }
         workspaceState.finishDisplayTransition(generation: generation)
         if !reflowZones.isEmpty { scheduleReflowWork() }
     }
@@ -1521,11 +1530,15 @@ final class RestoreEngine {
         sessionDisplayReadiness.finish()
         let changedDuringRestore = sessionDisplayChangePending
         sessionDisplayChangePending = false
-        if changedDuringRestore { _ = workspaceState.beginDisplayTransition() }
+        let generation = changedDuringRestore ? workspaceState.beginDisplayTransition() : nil
         workspaceState.finishSessionRecovery()
         sessionRestoreTargets.removeAll()
-        if changedDuringRestore { scheduleRestore(trigger: .displayChange) }
-        else if !reflowZones.isEmpty { scheduleReflowWork() }
+        if let generation {
+            settleDisplayChange(generation: generation)
+        } else {
+            onDisplaySetupSettled?()
+            if !reflowZones.isEmpty { scheduleReflowWork() }
+        }
         Self.logger.info("Session recovery finished")
     }
 }

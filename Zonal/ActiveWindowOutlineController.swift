@@ -187,7 +187,7 @@ final class ActiveWindowOutlineController {
         pendingPrewarm = pendingPrewarm.filter { keys.contains($0.key) }
         verifiedFrames = verifiedFrames.filter { keys.contains($0.key) }
         guard store.loadConfiguration().showActiveWindowOutline else {
-            pendingPrewarm.removeAll()
+            cancelPrewarm()
             return
         }
         let candidates = keys.filter { cornerRadii[$0] == nil && pendingPrewarm[$0] == nil }
@@ -206,7 +206,39 @@ final class ActiveWindowOutlineController {
                 guard let self else { return }
                 for key in candidates where self.pendingPrewarm[key] == token {
                     self.pendingPrewarm.removeValue(forKey: key)
-                    if self.cornerRadii[key] == nil, let radius = radii[key] { self.cornerRadii[key] = radius }
+                    if self.cornerRadii[key] == nil, let radius = radii[key] { self.cacheRadius(radius, for: key) }
+                }
+            }
+        }
+    }
+
+    private func cancelPrewarm() {
+        // A cached value with a pending query is only a provisional radius.
+        for key in pendingPrewarm.keys { cornerRadii.removeValue(forKey: key) }
+        pendingPrewarm.removeAll()
+    }
+
+    // WindowServer can publish a zero radius during a window's first frame.
+    // Reuse prewarm invalidation so a late reading cannot replace newer geometry.
+    private func cacheRadius(_ radius: CGFloat, for key: OutlineWindowKey) {
+        guard radius == 0 else {
+            pendingPrewarm.removeValue(forKey: key)
+            cornerRadii[key] = radius
+            return
+        }
+        let token = UUID()
+        pendingPrewarm[key] = token
+        cornerRadii[key] = 10
+        let query = radiusQuery
+        prewarmQueue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            let settled = query(key.number)
+            Task { @MainActor [weak self] in
+                guard let self, self.pendingPrewarm[key] == token else { return }
+                self.pendingPrewarm.removeValue(forKey: key)
+                guard self.cornerRadii[key] != nil, let settled else { return }
+                self.cornerRadii[key] = settled
+                if self.focusedKey == key, self.panel?.isVisible == true, self.geometryRefresh == nil {
+                    self.refresh()
                 }
             }
         }
@@ -371,6 +403,7 @@ final class ActiveWindowOutlineController {
 
     func stop() {
         isMonitoring = false
+        cancelPrewarm()
         hide()
         focusedKey = nil
         draggedWindowID = nil
@@ -471,14 +504,14 @@ final class ActiveWindowOutlineController {
                     }
                     if let frame {
                         self.cornerRadii = self.cornerRadii.filter { frames[$0.key] != nil }
-                        if let focused { self.cornerRadii[focused] = radius }
+                        if let focused, cachedRadius == nil { self.cacheRadius(radius, for: focused) }
                         // The watchdog already reads all visible frames. Reuse these exact,
                         // short-lived snapshots for a focus handoff without ordering out.
                         self.verifiedFrames = self.verifiedFrames.filter { quartzFrames[$0.key] != nil }
                         for (key, bounds) in quartzFrames where self.cornerRadii[key] != nil {
                             self.verifiedFrames[key] = VerifiedOutlineFrame(frame: bounds, verifiedAt: capturedAt)
                         }
-                        self.render(frame: frame, radius: radius)
+                        self.render(frame: frame, radius: self.cornerRadii[key] ?? radius)
                     }
                     else {
                         self.hide()

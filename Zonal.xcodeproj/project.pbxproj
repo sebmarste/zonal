@@ -22,6 +22,8 @@
 		D0F531FE6DE5791382B43EFC /* SettingsGeneral.swift in Sources */ = {isa = PBXBuildFile; fileRef = D6BAE5FEE31725D06A3114A0 /* SettingsGeneral.swift */; };
 		2551BA254127B73B46F2A146 /* SettingsEditing.swift in Sources */ = {isa = PBXBuildFile; fileRef = D988C68E57477F32720808B3 /* SettingsEditing.swift */; };
 		E2AC557DC97032584F7236FC /* SettingsDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = B2EED93A3067E38ABA64A3D3 /* SettingsDiagnostics.swift */; };
+		D9A200000000000000000001 /* WindowObservationPolicies.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9A200000000000000000002 /* WindowObservationPolicies.swift */; };
+		D9A100000000000000000001 /* ZonalPerformance.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9A100000000000000000002 /* ZonalPerformance.swift */; };
 		022BF90F300E5941CC3EA446 /* SettingsComponents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61CD73D553F19997B7428790 /* SettingsComponents.swift */; };
 		2EEDE3F82AEBD064235C3BAF /* AppContainerAutomation.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCF403CD14CC44B51A685B0A /* AppContainerAutomation.swift */; };
 		2CDDEBB17671F9DA187C8C11 /* AppContainer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 632597CF5906D1FA68403368 /* AppContainer.swift */; };
@@ -30,6 +32,7 @@
 		A00100000000000000000003 /* DefaultProfiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00200000000000000000003 /* DefaultProfiles.swift */; };
 		A00100000000000000000004 /* LayoutEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00200000000000000000004 /* LayoutEngine.swift */; };
 		A00100000000000000000005 /* ProfileManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00200000000000000000005 /* ProfileManager.swift */; };
+		C02100000000000000000001 /* NativeMenuBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = C02200000000000000000001 /* NativeMenuBar.swift */; };
 		A00100000000000000000006 /* PersistenceStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00200000000000000000006 /* PersistenceStore.swift */; };
 		A00100000000000000000008 /* PermissionsController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00200000000000000000008 /* PermissionsController.swift */; };
 		A00100000000000000000010 /* WindowRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = A00200000000000000000010 /* WindowRegistry.swift */; };
@@ -56,6 +59,9 @@
 		B00100000000000000000003 /* WindowBehaviorSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00200000000000000000003 /* WindowBehaviorSettings.swift */; };
 		B00100000000000000000004 /* WindowActionPolicies.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00200000000000000000004 /* WindowActionPolicies.swift */; };
 		B00100000000000000000005 /* WindowReliabilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00200000000000000000005 /* WindowReliabilityTests.swift */; };
+		D9A300000000000000000001 /* WindowObservationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9A300000000000000000002 /* WindowObservationTests.swift */; };
+		E3B100000000000000000001 /* WindowStabilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3B100000000000000000002 /* WindowStabilityTests.swift */; };
+		E3B200000000000000000001 /* WindowCompatibilityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3B200000000000000000002 /* WindowCompatibilityTests.swift */; };
 		B00100000000000000000006 /* WindowRuntimeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00200000000000000000006 /* WindowRuntimeTests.swift */; };
 		B00100000000000000000007 /* WindowTestFixtures.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00200000000000000000007 /* WindowTestFixtures.swift */; };
 		B00100000000000000000008 /* WindowInteractionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00200000000000000000008 /* WindowInteractionTests.swift */; };
@@ -67,9 +73,35 @@
 		B00100000000000000000014 /* OutlineWindowServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00200000000000000000014 /* OutlineWindowServer.swift */; };
 		B00100000000000000000015 /* OutlineWindowServerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00200000000000000000015 /* OutlineWindowServerTests.swift */; };
 		B00100000000000000000016 /* ZoneTabController.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00200000000000000000016 /* ZoneTabController.swift */; };
+		C6D84DAF2B6BBFA7F5E5A707 /* ZoneTabInteraction.swift in Sources */ = {isa = PBXBuildFile; fileRef = E32F3C3D54B71BCB60C1CCCC /* ZoneTabInteraction.swift */; };
+		C2CF6EAB6BC9AD76AD4985BE /* ZoneTabClock.swift in Sources */ = {isa = PBXBuildFile; fileRef = F52EFFE325C8F1150BE7C71C /* ZoneTabClock.swift */; };
+		480D90782D2D0A7D728151BC /* ZoneTabStripView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C51ABE89FB6CA58849AC618C /* ZoneTabStripView.swift */; };
+		2DE0498B06BD4E2DCC9823C9 /* ZoneTabPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 27BAB268625293100DEBD0DE /* ZoneTabPanel.swift */; };
+		96F644DEC6D60F3C8417188A /* ZoneTabOrdering.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3042059FC5FB956703AA15F /* ZoneTabOrdering.swift */; };
+		CDB658899AF1C758DD6E326E /* ZoneTabMenuBarGeometry.swift in Sources */ = {isa = PBXBuildFile; fileRef = C888D0D61AB3315AD599A639 /* ZoneTabMenuBarGeometry.swift */; };
+		7AB7A7E4D318074EC6E47D77 /* ZoneTabSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 482A82678E5244DC7981BB2E /* ZoneTabSnapshot.swift */; };
+		EE2B737E9E66725B3DB1C5A2 /* NativeMenuContinuity.swift in Sources */ = {isa = PBXBuildFile; fileRef = E164704013AACC848EC6E50E /* NativeMenuContinuity.swift */; };
+		75276EBBAB1E2F83436B0AB3 /* NativeMenuPreferences.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F56652761E4BD7CA931A44B /* NativeMenuPreferences.swift */; };
+		50428F6AE1A482DDCA73C8FF /* NativeMenuActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1EE57D74AFDD156AA8FB93A3 /* NativeMenuActions.swift */; };
+		6D3B629BF80EBC946F150C9A /* NativeMenuDiscovery.swift in Sources */ = {isa = PBXBuildFile; fileRef = D05690BFB99371CFB52762F1 /* NativeMenuDiscovery.swift */; };
+		736005405739F6A6F36BBE31 /* NativeMenuStrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21B78E288CDDE82DCC47F0CC /* NativeMenuStrip.swift */; };
+		A05DE18E97A7DA7CF08DA40E /* NativeMenuSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 38703F755CF9EAFB28AABC22 /* NativeMenuSettingsView.swift */; };
+		A38752104C29BBD80799FDFA /* NativeMenuCapture.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6C6CA60912488523AA9D12D /* NativeMenuCapture.swift */; };
+		B00100000000000000000023 /* NativeMenuMirror.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00200000000000000000023 /* NativeMenuMirror.swift */; };
 		B00100000000000000000017 /* ZoneTabTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00200000000000000000017 /* ZoneTabTests.swift */; };
+		CE0C95FD4F6E131316D251CA /* ZoneTabAppearanceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6D1AFEEE8469044DD7A9719F /* ZoneTabAppearanceTests.swift */; };
+		84C4C0D538D9B5A852632D31 /* ZoneTabOrderingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59B99F4C62F9C129428B2C53 /* ZoneTabOrderingTests.swift */; };
+		66BDB51D3F5A7E5E0DCA30A8 /* ZoneTabLayoutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7F5D538222BFE99294A87DC3 /* ZoneTabLayoutTests.swift */; };
+		9C4537F942D28B1AA960A987 /* ZoneTabInteractionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 746C134DCDCAEBE752CDE00C /* ZoneTabInteractionTests.swift */; };
+		D0CD4175864624297546D623 /* SystemControlsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2BAC989ABED386E553C964A /* SystemControlsTests.swift */; };
+		34E0CB8DF096C2731E573137 /* ProfileAppearanceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 662D808DE2F24F18E3743B09 /* ProfileAppearanceTests.swift */; };
+		8B9F98604CA948F38C15920F /* NativeMenuContinuityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7BB88082D9726AE920313998 /* NativeMenuContinuityTests.swift */; };
+		BB5C137DA55D6E970877F1AA /* NativeMenuPreferencesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BA235A3EAD62D38CE391F92F /* NativeMenuPreferencesTests.swift */; };
+		11C61E87C775D4DE132AE74B /* NativeMenuActionsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C43C5080FE7EE152F0D321E /* NativeMenuActionsTests.swift */; };
+		315E3A64A66A5617AB24685E /* NativeMenuCaptureTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB3A0662A81EC6AF17B15313 /* NativeMenuCaptureTests.swift */; };
 		B00100000000000000000018 /* ZoneTabShelf.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00200000000000000000018 /* ZoneTabShelf.swift */; };
 		B00100000000000000000019 /* ZoneTabFrame.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00200000000000000000019 /* ZoneTabFrame.swift */; };
+		B00100000000000000000040 /* ZoneTabWallpaper.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00200000000000000000040 /* ZoneTabWallpaper.swift */; };
 		B00100000000000000000020 /* ZoneTabShelfTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00200000000000000000020 /* ZoneTabShelfTests.swift */; };
 		B00100000000000000000021 /* ZoneTabFrameTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00200000000000000000021 /* ZoneTabFrameTests.swift */; };
 		B00100000000000000000022 /* ZoneTabPrototypeRenderingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B00200000000000000000022 /* ZoneTabPrototypeRenderingTests.swift */; };
@@ -101,6 +133,8 @@
 		D6BAE5FEE31725D06A3114A0 /* SettingsGeneral.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsGeneral.swift; sourceTree = "<group>"; };
 		D988C68E57477F32720808B3 /* SettingsEditing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsEditing.swift; sourceTree = "<group>"; };
 		B2EED93A3067E38ABA64A3D3 /* SettingsDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsDiagnostics.swift; sourceTree = "<group>"; };
+		D9A200000000000000000002 /* WindowObservationPolicies.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowObservationPolicies.swift; sourceTree = "<group>"; };
+		D9A100000000000000000002 /* ZonalPerformance.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZonalPerformance.swift; sourceTree = "<group>"; };
 		61CD73D553F19997B7428790 /* SettingsComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsComponents.swift; sourceTree = "<group>"; };
 		FCF403CD14CC44B51A685B0A /* AppContainerAutomation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppContainerAutomation.swift; sourceTree = "<group>"; };
 		632597CF5906D1FA68403368 /* AppContainer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppContainer.swift; sourceTree = "<group>"; };
@@ -109,6 +143,7 @@
 		A00200000000000000000003 /* DefaultProfiles.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DefaultProfiles.swift; sourceTree = "<group>"; };
 		A00200000000000000000004 /* LayoutEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LayoutEngine.swift; sourceTree = "<group>"; };
 		A00200000000000000000005 /* ProfileManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileManager.swift; sourceTree = "<group>"; };
+		C02200000000000000000001 /* NativeMenuBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMenuBar.swift; sourceTree = "<group>"; };
 		A00200000000000000000006 /* PersistenceStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PersistenceStore.swift; sourceTree = "<group>"; };
 		A00200000000000000000008 /* PermissionsController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PermissionsController.swift; sourceTree = "<group>"; };
 		A00200000000000000000010 /* WindowRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowRegistry.swift; sourceTree = "<group>"; };
@@ -138,6 +173,9 @@
 		B00200000000000000000003 /* WindowBehaviorSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowBehaviorSettings.swift; sourceTree = "<group>"; };
 		B00200000000000000000004 /* WindowActionPolicies.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowActionPolicies.swift; sourceTree = "<group>"; };
 		B00200000000000000000005 /* WindowReliabilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowReliabilityTests.swift; sourceTree = "<group>"; };
+		D9A300000000000000000002 /* WindowObservationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowObservationTests.swift; sourceTree = "<group>"; };
+		E3B100000000000000000002 /* WindowStabilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowStabilityTests.swift; sourceTree = "<group>"; };
+		E3B200000000000000000002 /* WindowCompatibilityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowCompatibilityTests.swift; sourceTree = "<group>"; };
 		B00200000000000000000006 /* WindowRuntimeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowRuntimeTests.swift; sourceTree = "<group>"; };
 		B00200000000000000000007 /* WindowTestFixtures.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowTestFixtures.swift; sourceTree = "<group>"; };
 		B00200000000000000000008 /* WindowInteractionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowInteractionTests.swift; sourceTree = "<group>"; };
@@ -149,9 +187,35 @@
 		B00200000000000000000014 /* OutlineWindowServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutlineWindowServer.swift; sourceTree = "<group>"; };
 		B00200000000000000000015 /* OutlineWindowServerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutlineWindowServerTests.swift; sourceTree = "<group>"; };
 		B00200000000000000000016 /* ZoneTabController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoneTabController.swift; sourceTree = "<group>"; };
+		E32F3C3D54B71BCB60C1CCCC /* ZoneTabInteraction.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoneTabInteraction.swift; sourceTree = "<group>"; };
+		F52EFFE325C8F1150BE7C71C /* ZoneTabClock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoneTabClock.swift; sourceTree = "<group>"; };
+		C51ABE89FB6CA58849AC618C /* ZoneTabStripView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoneTabStripView.swift; sourceTree = "<group>"; };
+		27BAB268625293100DEBD0DE /* ZoneTabPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoneTabPanel.swift; sourceTree = "<group>"; };
+		B3042059FC5FB956703AA15F /* ZoneTabOrdering.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoneTabOrdering.swift; sourceTree = "<group>"; };
+		C888D0D61AB3315AD599A639 /* ZoneTabMenuBarGeometry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoneTabMenuBarGeometry.swift; sourceTree = "<group>"; };
+		482A82678E5244DC7981BB2E /* ZoneTabSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoneTabSnapshot.swift; sourceTree = "<group>"; };
+		E164704013AACC848EC6E50E /* NativeMenuContinuity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMenuContinuity.swift; sourceTree = "<group>"; };
+		6F56652761E4BD7CA931A44B /* NativeMenuPreferences.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMenuPreferences.swift; sourceTree = "<group>"; };
+		1EE57D74AFDD156AA8FB93A3 /* NativeMenuActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMenuActions.swift; sourceTree = "<group>"; };
+		D05690BFB99371CFB52762F1 /* NativeMenuDiscovery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMenuDiscovery.swift; sourceTree = "<group>"; };
+		21B78E288CDDE82DCC47F0CC /* NativeMenuStrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMenuStrip.swift; sourceTree = "<group>"; };
+		38703F755CF9EAFB28AABC22 /* NativeMenuSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMenuSettingsView.swift; sourceTree = "<group>"; };
+		F6C6CA60912488523AA9D12D /* NativeMenuCapture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMenuCapture.swift; sourceTree = "<group>"; };
+		B00200000000000000000023 /* NativeMenuMirror.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMenuMirror.swift; sourceTree = "<group>"; };
 		B00200000000000000000017 /* ZoneTabTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoneTabTests.swift; sourceTree = "<group>"; };
+		6D1AFEEE8469044DD7A9719F /* ZoneTabAppearanceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoneTabAppearanceTests.swift; sourceTree = "<group>"; };
+		59B99F4C62F9C129428B2C53 /* ZoneTabOrderingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoneTabOrderingTests.swift; sourceTree = "<group>"; };
+		7F5D538222BFE99294A87DC3 /* ZoneTabLayoutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoneTabLayoutTests.swift; sourceTree = "<group>"; };
+		746C134DCDCAEBE752CDE00C /* ZoneTabInteractionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoneTabInteractionTests.swift; sourceTree = "<group>"; };
+		F2BAC989ABED386E553C964A /* SystemControlsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemControlsTests.swift; sourceTree = "<group>"; };
+		662D808DE2F24F18E3743B09 /* ProfileAppearanceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileAppearanceTests.swift; sourceTree = "<group>"; };
+		7BB88082D9726AE920313998 /* NativeMenuContinuityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMenuContinuityTests.swift; sourceTree = "<group>"; };
+		BA235A3EAD62D38CE391F92F /* NativeMenuPreferencesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMenuPreferencesTests.swift; sourceTree = "<group>"; };
+		9C43C5080FE7EE152F0D321E /* NativeMenuActionsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMenuActionsTests.swift; sourceTree = "<group>"; };
+		FB3A0662A81EC6AF17B15313 /* NativeMenuCaptureTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeMenuCaptureTests.swift; sourceTree = "<group>"; };
 		B00200000000000000000018 /* ZoneTabShelf.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoneTabShelf.swift; sourceTree = "<group>"; };
 		B00200000000000000000019 /* ZoneTabFrame.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoneTabFrame.swift; sourceTree = "<group>"; };
+		B00200000000000000000040 /* ZoneTabWallpaper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoneTabWallpaper.swift; sourceTree = "<group>"; };
 		B00200000000000000000020 /* ZoneTabShelfTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoneTabShelfTests.swift; sourceTree = "<group>"; };
 		B00200000000000000000021 /* ZoneTabFrameTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoneTabFrameTests.swift; sourceTree = "<group>"; };
 		B00200000000000000000022 /* ZoneTabPrototypeRenderingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ZoneTabPrototypeRenderingTests.swift; sourceTree = "<group>"; };
@@ -193,6 +257,8 @@
 				FCF403CD14CC44B51A685B0A /* AppContainerAutomation.swift */,
 				61CD73D553F19997B7428790 /* SettingsComponents.swift */,
 				B2EED93A3067E38ABA64A3D3 /* SettingsDiagnostics.swift */,
+				D9A200000000000000000002 /* WindowObservationPolicies.swift */,
+				D9A100000000000000000002 /* ZonalPerformance.swift */,
 				D988C68E57477F32720808B3 /* SettingsEditing.swift */,
 				D6BAE5FEE31725D06A3114A0 /* SettingsGeneral.swift */,
 				B07897C4508750F6F5E815B9 /* SettingsLayoutEditor.swift */,
@@ -209,16 +275,33 @@
 				A00200000000000000000003 /* DefaultProfiles.swift */,
 				A00200000000000000000004 /* LayoutEngine.swift */,
 				A00200000000000000000005 /* ProfileManager.swift */,
+				C02200000000000000000001 /* NativeMenuBar.swift */,
 				A00200000000000000000006 /* PersistenceStore.swift */,
 				A00200000000000000000008 /* PermissionsController.swift */,
 				A00200000000000000000010 /* WindowRegistry.swift */,
 				B00200000000000000000001 /* ActiveWindowOutlineController.swift */,
 				B00200000000000000000014 /* OutlineWindowServer.swift */,
 				B00200000000000000000016 /* ZoneTabController.swift */,
+				E32F3C3D54B71BCB60C1CCCC /* ZoneTabInteraction.swift */,
+				F52EFFE325C8F1150BE7C71C /* ZoneTabClock.swift */,
+				C51ABE89FB6CA58849AC618C /* ZoneTabStripView.swift */,
+				27BAB268625293100DEBD0DE /* ZoneTabPanel.swift */,
+				B3042059FC5FB956703AA15F /* ZoneTabOrdering.swift */,
+				C888D0D61AB3315AD599A639 /* ZoneTabMenuBarGeometry.swift */,
+				482A82678E5244DC7981BB2E /* ZoneTabSnapshot.swift */,
+				E164704013AACC848EC6E50E /* NativeMenuContinuity.swift */,
+				6F56652761E4BD7CA931A44B /* NativeMenuPreferences.swift */,
+				1EE57D74AFDD156AA8FB93A3 /* NativeMenuActions.swift */,
+				D05690BFB99371CFB52762F1 /* NativeMenuDiscovery.swift */,
+				21B78E288CDDE82DCC47F0CC /* NativeMenuStrip.swift */,
+				38703F755CF9EAFB28AABC22 /* NativeMenuSettingsView.swift */,
+				F6C6CA60912488523AA9D12D /* NativeMenuCapture.swift */,
+				B00200000000000000000023 /* NativeMenuMirror.swift */,
 				C00200000000000000000003 /* ThirdPartyNotices.txt */,
                 C00200000000000000000001 /* SystemControls.swift */,
 				C00200000000000000000002 /* SystemControlPanels.swift */,
 				B00200000000000000000019 /* ZoneTabFrame.swift */,
+				B00200000000000000000040 /* ZoneTabWallpaper.swift */,
 				B00200000000000000000018 /* ZoneTabShelf.swift */,
 				B00200000000000000000002 /* ZonalDoctor.swift */,
 				B00200000000000000000003 /* WindowBehaviorSettings.swift */,
@@ -247,9 +330,22 @@
 			children = (
 				A00200000000000000000014 /* LayoutEngineTests.swift */,
 				B00200000000000000000005 /* WindowReliabilityTests.swift */,
+				D9A300000000000000000002 /* WindowObservationTests.swift */,
+				E3B100000000000000000002 /* WindowStabilityTests.swift */,
+				E3B200000000000000000002 /* WindowCompatibilityTests.swift */,
 				B00200000000000000000006 /* WindowRuntimeTests.swift */,
 				B00200000000000000000015 /* OutlineWindowServerTests.swift */,
 				B00200000000000000000017 /* ZoneTabTests.swift */,
+				6D1AFEEE8469044DD7A9719F /* ZoneTabAppearanceTests.swift */,
+				59B99F4C62F9C129428B2C53 /* ZoneTabOrderingTests.swift */,
+				7F5D538222BFE99294A87DC3 /* ZoneTabLayoutTests.swift */,
+				746C134DCDCAEBE752CDE00C /* ZoneTabInteractionTests.swift */,
+				F2BAC989ABED386E553C964A /* SystemControlsTests.swift */,
+				662D808DE2F24F18E3743B09 /* ProfileAppearanceTests.swift */,
+				7BB88082D9726AE920313998 /* NativeMenuContinuityTests.swift */,
+				BA235A3EAD62D38CE391F92F /* NativeMenuPreferencesTests.swift */,
+				9C43C5080FE7EE152F0D321E /* NativeMenuActionsTests.swift */,
+				FB3A0662A81EC6AF17B15313 /* NativeMenuCaptureTests.swift */,
 				B00200000000000000000022 /* ZoneTabPrototypeRenderingTests.swift */,
 				B00200000000000000000021 /* ZoneTabFrameTests.swift */,
 				B00200000000000000000020 /* ZoneTabShelfTests.swift */,
@@ -371,6 +467,8 @@
 				2EEDE3F82AEBD064235C3BAF /* AppContainerAutomation.swift in Sources */,
 				022BF90F300E5941CC3EA446 /* SettingsComponents.swift in Sources */,
 				E2AC557DC97032584F7236FC /* SettingsDiagnostics.swift in Sources */,
+				D9A200000000000000000001 /* WindowObservationPolicies.swift in Sources */,
+				D9A100000000000000000001 /* ZonalPerformance.swift in Sources */,
 				2551BA254127B73B46F2A146 /* SettingsEditing.swift in Sources */,
 				D0F531FE6DE5791382B43EFC /* SettingsGeneral.swift in Sources */,
 				95412E49A4C8A801770FDCDF /* SettingsLayoutEditor.swift in Sources */,
@@ -387,15 +485,32 @@
 				A00100000000000000000003 /* DefaultProfiles.swift in Sources */,
 				A00100000000000000000004 /* LayoutEngine.swift in Sources */,
 				A00100000000000000000005 /* ProfileManager.swift in Sources */,
+				C02100000000000000000001 /* NativeMenuBar.swift in Sources */,
 				A00100000000000000000006 /* PersistenceStore.swift in Sources */,
 				A00100000000000000000008 /* PermissionsController.swift in Sources */,
 				A00100000000000000000010 /* WindowRegistry.swift in Sources */,
 				B00100000000000000000001 /* ActiveWindowOutlineController.swift in Sources */,
 				B00100000000000000000014 /* OutlineWindowServer.swift in Sources */,
 				B00100000000000000000016 /* ZoneTabController.swift in Sources */,
+				C6D84DAF2B6BBFA7F5E5A707 /* ZoneTabInteraction.swift in Sources */,
+				C2CF6EAB6BC9AD76AD4985BE /* ZoneTabClock.swift in Sources */,
+				480D90782D2D0A7D728151BC /* ZoneTabStripView.swift in Sources */,
+				2DE0498B06BD4E2DCC9823C9 /* ZoneTabPanel.swift in Sources */,
+				96F644DEC6D60F3C8417188A /* ZoneTabOrdering.swift in Sources */,
+				CDB658899AF1C758DD6E326E /* ZoneTabMenuBarGeometry.swift in Sources */,
+				7AB7A7E4D318074EC6E47D77 /* ZoneTabSnapshot.swift in Sources */,
+				EE2B737E9E66725B3DB1C5A2 /* NativeMenuContinuity.swift in Sources */,
+				75276EBBAB1E2F83436B0AB3 /* NativeMenuPreferences.swift in Sources */,
+				50428F6AE1A482DDCA73C8FF /* NativeMenuActions.swift in Sources */,
+				6D3B629BF80EBC946F150C9A /* NativeMenuDiscovery.swift in Sources */,
+				736005405739F6A6F36BBE31 /* NativeMenuStrip.swift in Sources */,
+				A05DE18E97A7DA7CF08DA40E /* NativeMenuSettingsView.swift in Sources */,
+				A38752104C29BBD80799FDFA /* NativeMenuCapture.swift in Sources */,
+				B00100000000000000000023 /* NativeMenuMirror.swift in Sources */,
 				C00100000000000000000001 /* SystemControls.swift in Sources */,
 				C00100000000000000000002 /* SystemControlPanels.swift in Sources */,
 				B00100000000000000000019 /* ZoneTabFrame.swift in Sources */,
+				B00100000000000000000040 /* ZoneTabWallpaper.swift in Sources */,
 				B00100000000000000000018 /* ZoneTabShelf.swift in Sources */,
 				B00100000000000000000002 /* ZonalDoctor.swift in Sources */,
 				B00100000000000000000003 /* WindowBehaviorSettings.swift in Sources */,
@@ -424,9 +539,22 @@
 			files = (
 				A00100000000000000000014 /* LayoutEngineTests.swift in Sources */,
 				B00100000000000000000005 /* WindowReliabilityTests.swift in Sources */,
+				D9A300000000000000000001 /* WindowObservationTests.swift in Sources */,
+				E3B100000000000000000001 /* WindowStabilityTests.swift in Sources */,
+				E3B200000000000000000001 /* WindowCompatibilityTests.swift in Sources */,
 				B00100000000000000000006 /* WindowRuntimeTests.swift in Sources */,
 				B00100000000000000000015 /* OutlineWindowServerTests.swift in Sources */,
 				B00100000000000000000017 /* ZoneTabTests.swift in Sources */,
+				CE0C95FD4F6E131316D251CA /* ZoneTabAppearanceTests.swift in Sources */,
+				84C4C0D538D9B5A852632D31 /* ZoneTabOrderingTests.swift in Sources */,
+				66BDB51D3F5A7E5E0DCA30A8 /* ZoneTabLayoutTests.swift in Sources */,
+				9C4537F942D28B1AA960A987 /* ZoneTabInteractionTests.swift in Sources */,
+				D0CD4175864624297546D623 /* SystemControlsTests.swift in Sources */,
+				34E0CB8DF096C2731E573137 /* ProfileAppearanceTests.swift in Sources */,
+				8B9F98604CA948F38C15920F /* NativeMenuContinuityTests.swift in Sources */,
+				BB5C137DA55D6E970877F1AA /* NativeMenuPreferencesTests.swift in Sources */,
+				11C61E87C775D4DE132AE74B /* NativeMenuActionsTests.swift in Sources */,
+				315E3A64A66A5617AB24685E /* NativeMenuCaptureTests.swift in Sources */,
 				B00100000000000000000022 /* ZoneTabPrototypeRenderingTests.swift in Sources */,
 				B00100000000000000000021 /* ZoneTabFrameTests.swift in Sources */,
 				B00100000000000000000020 /* ZoneTabShelfTests.swift in Sources */,

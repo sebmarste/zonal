@@ -17,6 +17,7 @@ final class WorkspaceStateService {
     private var selectedZoneID: ZoneID = .center
     private var currentMode: SwitcherMode = .allWindows
     private var focusVerificationGeneration: UUID?
+    private var focusIntents = FocusIntentHistory()
     private var preparedFocusWindowID: LiveWindowID?
     var onWindowsChanged: (() -> Void)?
     var onWindowInventoryChanged: (([ManagedWindow]) -> Void)?
@@ -69,6 +70,13 @@ final class WorkspaceStateService {
 
     func start() {
         focusHistoryBaseline = store.loadZoneStackState()
+        windowController.onFocusSubmitted = { [weak self] window in
+            self?.focusIntents.submit(window.element, at: ProcessInfo.processInfo.systemUptime)
+            ZonalPerformance.shared.record("focus.submitted", window: window.id)
+        }
+        windowTracker.needsFocusConfirmation = { [weak self] element in
+            self?.focusIntents.classify(element, at: ProcessInfo.processInfo.systemUptime) == .possibleLateEcho
+        }
         focusEventSequence = 0
         deferredFocusEvents.removeAll()
         windowTracker.onFocusChanged = { [weak self] window in
@@ -98,7 +106,8 @@ final class WorkspaceStateService {
                 let context = self.workspaceContext()
                 let changedZones = previousZones.union(context.windows.filter { changedIDs.contains($0.id) }
                     .compactMap { self.assignment(for: $0, context: context)?.zoneID })
-                for zone in context.profile.zones where (zone.windowPresentation != .overlap || self.tabOwner(for: zone, context: context) != nil) && changedZones.contains(zone.id) {
+                for zone in context.profile.zones where (context.profile.appearance(for: zone).presentation != .overlap
+                    || self.tabOwner(for: zone, context: context) != nil) && changedZones.contains(zone.id) {
                     self.onZonePresentationNeedsLayout?(zone.id)
                 }
             }
@@ -132,6 +141,9 @@ final class WorkspaceStateService {
         _ = store.flushPendingWorkspaceWrite()
         windowTracker.onDisplayInventorySettled = nil
         windowTracker.onFocusChanged = nil
+        windowTracker.needsFocusConfirmation = nil
+        windowController.onFocusSubmitted = nil
+        focusIntents = FocusIntentHistory()
         windowTracker.onWindowsChanged = nil
         onWindowInventoryChanged = nil
         onOutlineEnvironmentChanged = nil
@@ -657,23 +669,38 @@ final class WorkspaceStateService {
 
     func tabSnapshots() -> [ZoneTabSnapshot] {
         // Rendering may resume from retained identities before placement recovery finishes.
-        guard !focusedIsFullScreen else {
-            recordTabSnapshotState(reason: "focused-full-screen"); return []
-        }
         let context = workspaceContext()
+        let availableDisplays: Set<UInt32>?
+        if let focused = windowTracker.focusedWindow, focused.isFullScreen {
+            let frame = focused.isOnCurrentSpace && !focused.isProvisional
+                ? observedFrames[focused.id] ?? focused.observedFrame : nil
+            let remaining = ZoneTabGroupPolicy.displaysOutsideFullScreen(frame, in: context.snapshot)
+            guard !remaining.isEmpty else {
+                recordTabSnapshotState(reason: "focused-full-screen"); return []
+            }
+            availableDisplays = remaining
+        } else {
+            availableDisplays = nil
+        }
         guard profileManager.matchedProfile(for: context.snapshot) != nil else {
             recordTabSnapshotState(reason: "unmatched-display-profile", profileID: context.profile.id); return []
         }
-        guard context.profile.zones.contains(where: { $0.windowPresentation == .tabs }) else {
+        guard context.profile.zones.contains(where: { context.profile.appearance(for: $0).presentation.isTabbed }) else {
             recordTabSnapshotState(reason: "tabs-disabled", profileID: context.profile.id); return []
         }
         let assignmentMap = assignmentsByWindowID(context: context)
         let state = store.loadZoneStackState()
         let focused = focusedAssignmentID(context: context, assignmentByWindowID: assignmentMap)
+        let configuration = store.loadConfiguration()
+        // Cosmetic changes skip reconciliation, so the inventory's cached profile may be older.
+        let appearanceProfile = configuration.profiles.first { $0.id == context.profile.id } ?? context.profile
+        let appearance = configuration.tabAppearance(for: appearanceProfile)
+        let statusZone = appearance.statusZone(in: appearanceProfile)
         let snapshots: [ZoneTabSnapshot] = context.profile.zones.compactMap { zone in
-            guard zone.windowPresentation == .tabs,
+            guard context.profile.appearance(for: zone).presentation.isTabbed,
                   tabOwner(for: zone, context: context)?.id == zone.id,
-                  let display = display(for: zone, context: context) else { return nil }
+                  let display = display(for: zone, context: context),
+                  availableDisplays?.contains(display.id) != false else { return nil }
             let members = context.profile.zones.filter { tabOwner(for: $0, context: context)?.id == zone.id }
             let shared = members.count > 1
             var itemsByZone: [ZoneID: [SwitcherItem]] = [:]
@@ -701,7 +728,7 @@ final class WorkspaceStateService {
                 for window in windows where assignmentMap[window.id].map({
                         ZoneReflowPolicy.includes($0, zones: [member.id], profile: context.profile, includeOverlap: true)
                     }) == true {
-                    fittedWindowIDs.insert(window.id)
+                    fittedWindowIDs.insert(window.presentationID)
                 }
             }
             guard !stackItems.isEmpty else { return nil }
@@ -710,12 +737,8 @@ final class WorkspaceStateService {
             let primaryZone = focused.flatMap { zoneByAssignment[$0] }
                 ?? state.globalRecency.lazy.compactMap { zoneByAssignment[$0] }.first
                 ?? (itemsByZone[zone.id]?.isEmpty == false ? zone.id : stackItems[0].zoneID)
-            let configuration = store.loadConfiguration()
             var ownItems = itemsByZone[primaryZone] ?? []
             var otherItems: [SwitcherItem] = []
-            // Cosmetic changes skip reconciliation, so the inventory's cached profile may be older.
-            let appearanceProfile = configuration.profiles.first { $0.id == context.profile.id } ?? context.profile
-            let appearance = configuration.tabAppearance(for: appearanceProfile)
             switch appearance.overlappingTabs {
             case .currentZoneOnly:
                 break
@@ -727,24 +750,41 @@ final class WorkspaceStateService {
                     available: stackItems.map(\.assignmentID), current: focused, history: state.globalRecency
                 ).compactMap { byID[$0] }
             }
+            let showsStatusItems = members.contains { $0.id == statusZone }
             return ZoneTabSnapshot(zoneID: zone.id, edge: appearance.edge,
-                layout: ZoneTabLayout(zoneFrame: layoutEngine.zoneFrame(for: zone, in: display.placementFrame, spacing: context.profile.zoneSpacing), edge: appearance.edge, style: zone.tabStyle, borderWidth: zone.tabBorderWidth),
-                items: ownItems, showsNames: appearance.showsNames, outlineStyle: WindowOutlineStyle(configuration: store.loadConfiguration()),
+                layout: tabLayout(for: zone, display: display, profile: context.profile, edge: appearance.edge),
+                items: ownItems, showsNames: appearance.showsNames, outlineStyle: WindowOutlineStyle(configuration: configuration),
                 hasFittedWindows: !fittedWindowIDs.isEmpty, otherZoneItems: otherItems, stackItems: stackItems,
                 fittedWindowIDs: fittedWindowIDs,
-                showsClock: appearance.showsClock && members.contains { $0.id == context.profile.mainZoneID },
-                systemControls: members.contains { $0.id == context.profile.mainZoneID } ? appearance.systemControls : nil,
+                showsClock: appearance.showsClock && showsStatusItems,
+                systemControls: showsStatusItems ? appearance.systemControls : nil,
                 moveDestinations: context.profile.zones.filter { self.display(for: $0, context: context) != nil },
                 sizeActions: Dictionary(uniqueKeysWithValues: context.assignments.compactMap { assignment in
                     guard stackItems.contains(where: { $0.assignmentID == assignment.id }) else { return nil }
                     if !assignment.fitsZone(in: context.profile.id) { return (assignment.id, ZoneTabAction.fit) }
                     return assignment.savedCustomPlacementsByProfileID[context.profile.id] == nil
                         ? nil : (assignment.id, ZoneTabAction.restoreCustom)
-                }))
+                }), hostsStatusItems: showsStatusItems,
+                statusDisplayFrame: showsStatusItems ? display.frame : nil,
+                showsNativeMenuItems: showsStatusItems && appearance.nativeMenuItems?.isEnabled == true,
+                nativeMenuPaletteEnabled: appearance.nativeMenuItems?.isEnabled == true
+                    && appearance.nativeMenuItems?.matchesNativeColors == true,
+                nativeMenuItemPreferences: showsStatusItems ? appearance.nativeMenuItems?.preferences ?? [] : [],
+                nativeMenuBundleIDs: showsStatusItems ? appearance.nativeMenuItems?.nativeMenuBundleIDs ?? [] : [],
+                nativeMenuProfileID: context.profile.id)
         }
         recordTabSnapshotState(reason: snapshots.isEmpty ? "no-eligible-windows" : "ready",
                                profileID: context.profile.id, count: snapshots.count)
         return snapshots
+    }
+
+    private func tabLayout(for zone: Zone, display: DisplaySnapshot.Display, profile: DisplayProfile,
+                           edge: ZoneTabEdge) -> ZoneTabLayout {
+        let appearance = profile.appearance(for: zone)
+        let frame = layoutEngine.zoneFrame(for: zone, in: display.placementFrame, spacing: profile.zoneSpacing)
+        let startsAtTop = zone.frame.roundedToPercentStep().y <= 0
+        return ZoneTabLayout(zoneFrame: frame, edge: edge, style: appearance.presentation.tabStyle, borderWidth: appearance.tabBorderWidth,
+                             topOf: startsAtTop ? display : nil)
     }
 
     private func tabOwner(for zone: Zone, context: WorkspaceContext) -> Zone? {
@@ -925,9 +965,12 @@ final class WorkspaceStateService {
         case .zoneFit:
             let zoneFrame = layoutEngine.zoneFrame(for: zone, in: display.placementFrame, spacing: context.profile.zoneSpacing)
             if let owner = tabOwner(for: zone, context: context) {
-                return (ZoneTabLayout(zoneFrame: layoutEngine.zoneFrame(for: owner, in: display.placementFrame, spacing: profile.zoneSpacing), edge: store.loadConfiguration().tabAppearance(for: profile).edge, style: owner.tabStyle, borderWidth: owner.tabBorderWidth).windowFrame, display.placementFrame)
+                let edge = store.loadConfiguration().tabAppearance(for: profile).edge
+                return (tabLayout(for: owner, display: display, profile: profile, edge: edge).windowFrame,
+                        display.placementFrame)
             }
-            guard zone.windowPresentation == .peekStack,
+            let appearance = profile.appearance(for: zone)
+            guard appearance.presentation == .peekStack,
                   let stackAssignments else {
                 return (zoneFrame, display.placementFrame)
             }
@@ -941,13 +984,13 @@ final class WorkspaceStateService {
             let available = Set(fitted.map(\.id))
             let ordered = history.filter(available.contains)
                 + fitted.map(\.id).filter { !history.contains($0) }
-            let frames = ZonePeekStackLayoutPolicy(preferredPeekWidth: CGFloat(min(160, max(8, zone.peekWidth)))).frames(
+            let frames = ZonePeekStackLayoutPolicy(preferredPeekWidth: CGFloat(min(160, max(8, appearance.peekWidth)))).frames(
                 in: zoneFrame,
                 assignmentIDs: ordered,
                 // Custom/unplaced focus must not replace the last focused peek member.
                 activeAssignmentID: [activeAssignmentID, state.activeAssignmentByZone[zone.id]]
                     .compactMap { $0 }.first(where: available.contains) ?? ordered.first,
-                direction: zone.peekDirection
+                direction: appearance.peekDirection
             )
             return (frames[assignment.id] ?? zoneFrame, display.placementFrame)
         case .custom(_, let roleID, let normalizedDisplayFrame):
@@ -1224,6 +1267,8 @@ final class WorkspaceStateService {
     }
 
     private func markWindowFocused(_ rawWindow: ManagedWindow) {
+        let observation = focusIntents.observed(rawWindow.element, at: ProcessInfo.processInfo.systemUptime)
+        ZonalPerformance.shared.record("focus." + observation.rawValue, window: rawWindow.id)
         Self.logger.info("handoff.stage=observedFocus window=\(rawWindow.id) uptime=\(ProcessInfo.processInfo.systemUptime)")
         onFocusedWindowChanged?(rawWindow)
         // Inventory/display callbacks own discovery. Exact known focus needs only history projection.
@@ -1253,6 +1298,7 @@ final class WorkspaceStateService {
     }
 
     func cancelPendingFocus() {
+        focusIntents.retire(at: ProcessInfo.processInfo.systemUptime)
         focusVerificationGeneration = nil
         switcherFocusGeneration = nil
         onFocusRequest?()
@@ -1271,6 +1317,8 @@ final class WorkspaceStateService {
         windowRegistry.focusedWindow { [weak self] focusedWindow in
             guard let self, self.focusVerificationGeneration == generation else { return }
             if let focusedWindow, self.windowRegistry.elementsMatch(focusedWindow, window) {
+                _ = self.focusIntents.observed(window.element, at: ProcessInfo.processInfo.systemUptime)
+                ZonalPerformance.shared.record("focus.verified", window: window.id)
                 let previousActive = self.store.loadZoneStackState().activeAssignmentByZone[zoneID]
                 self.recordObservedFocus(assignmentID: assignmentID, zoneID: zoneID)
                 self.focusVerificationGeneration = nil
@@ -1290,6 +1338,8 @@ final class WorkspaceStateService {
             }
             let retryDelays: [TimeInterval] = [0.05, 0.15, 0.4, 0.8]
             guard attempt < retryDelays.count else {
+                self.focusIntents.retire(at: ProcessInfo.processInfo.systemUptime)
+                ZonalPerformance.shared.record("focus.unconfirmed", window: window.id)
                 self.focusVerificationGeneration = nil
                 Self.logger.info("Switcher focus was not confirmed; MRU was left unchanged")
                 return
@@ -1402,6 +1452,9 @@ final class WorkspaceStateService {
         let profile = profileManager.matchedProfile(for: snapshot) ?? profileManager.selectedProfile(for: snapshot)
         let discoveredWindows = windowTracker.currentSpaceWindows
         observedFrames = windowRegistry.currentSpaceFrames()
+        for window in discoveredWindows where window.presentationID != window.id {
+            observedFrames[window.id] = observedFrames[window.presentationID]
+        }
         let excludedBundleIdentifiers = Set(store.loadConfiguration().excludedBundleIdentifiers)
         let windows = discoveredWindows.filter {
             !excludedBundleIdentifiers.contains($0.identity.bundleIdentifier)

@@ -6,6 +6,7 @@ extension SettingsView {
     var generalSection: some View {
         VStack(spacing: 12) {
             Panel(maxHeight: false) { systemAccess }
+            draggingSection
             Panel(maxHeight: false) {
                 ApplicationRulesView(configuration: $configuration, zones: zoneCatalog, commit: { persist() })
             }

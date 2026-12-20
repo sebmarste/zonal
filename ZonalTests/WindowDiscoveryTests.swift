@@ -325,20 +325,374 @@ final class WindowDiscoveryTests: XCTestCase {
         XCTAssertEqual(tracker.focusedWindowID, second.id)
     }
 
-    func testMetadataRequestsRejectOlderSiblingUpdatesAndDestroyedWindowResults() {
+    func testMetadataBurstUsesOneActiveAndOneFollowUpReadPerElement() throws {
         let first = AXUIElementCreateApplication(42)
         let second = AXUIElementCreateApplication(43)
         var requests = AXMetadataRequests()
-        let older = requests.begin(element: first)
-        let unrelated = requests.begin(element: second)
-        let newer = requests.begin(element: first)
-        XCTAssertFalse(requests.finish(element: first, generation: older))
-        XCTAssertTrue(requests.finish(element: second, generation: unrelated))
-        XCTAssertTrue(requests.finish(element: first, generation: newer))
-        XCTAssertFalse(requests.finish(element: first, generation: newer))
-        let destroyed = requests.begin(element: first)
+        var delivered: [Int] = []
+        let older = try XCTUnwrap(requests.begin(element: first) { _ in delivered.append(0) })
+        let unrelated = try XCTUnwrap(requests.begin(element: second) { _ in delivered.append(-1) })
+        for i in 1...99 {
+            XCTAssertNil(requests.begin(element: first) { _ in delivered.append(i) })
+        }
+        guard case .reread(let newer) = requests.finish(element: first, generation: older),
+              case .deliver(let sibling) = requests.finish(element: second, generation: unrelated),
+              case .deliver(let latest) = requests.finish(element: first, generation: newer)
+        else { return XCTFail("100 notifications should schedule only two reads of the first element") }
+        sibling(nil)
+        latest(nil)
+        XCTAssertEqual(delivered, [-1, 99])
+        XCTAssertNil(requests.finish(element: first, generation: newer))
+        let destroyed = try XCTUnwrap(requests.begin(element: first) { _ in XCTFail("Destroyed element") })
         requests.invalidate(element: first)
-        XCTAssertFalse(requests.finish(element: first, generation: destroyed))
+        XCTAssertNil(requests.finish(element: first, generation: destroyed))
+    }
+
+    func testInventoryReservesDirectAndRetainedIDsBeforeHeuristicsInEitherOrder() {
+        let registry = WindowRegistry()
+        var known = managedWindow(cgWindowID: 8, observedOrder: 0, titleHint: "shared")
+        known.element = AXUIElementCreateApplication(42)
+        let attributes: [String: Any] = [kAXRoleAttribute: kAXWindowRole, kAXTitleAttribute: "shared"]
+        let first = AXWindowSnapshot(element: known.element, attributes: attributes, directID: 8)
+        let sibling = AXWindowSnapshot(element: AXUIElementCreateApplication(43), attributes: attributes, directID: nil)
+        let row: [String: Any] = [
+            kCGWindowOwnerPID as String: NSNumber(value: 42),
+            kCGWindowNumber as String: UInt32(8), kCGWindowName as String: "shared",
+            kCGWindowBounds as String: CGRect(x: 0, y: 0, width: 100, height: 100).dictionaryRepresentation,
+            kCGWindowLayer as String: NSNumber(value: 0)
+        ]
+        func resolve(_ snapshots: [AXWindowSnapshot], known: [ManagedWindow] = []) -> [UInt32?] {
+            registry.resolveInventoryIDs(snapshots, pid: 42, known: known, onScreen: [row],
+                                         allSpaces: { XCTFail("Visible windows only"); return [] }).map(\.windowID)
+        }
+        XCTAssertEqual(resolve([sibling]), [8])
+        XCTAssertEqual(resolve([sibling], known: [known]), [nil])
+        XCTAssertEqual(resolve([first, sibling]), [8, nil])
+        XCTAssertEqual(resolve([sibling, first]), [nil, 8])
+        var unknown = first
+        unknown.directID = nil
+        XCTAssertEqual(resolve([sibling, unknown]), [nil, nil])
+        XCTAssertEqual(resolve([unknown, sibling]), [nil, nil])
+        XCTAssertEqual(resolve([sibling, unknown], known: [known]), [nil, 8])
+        var duplicate = sibling
+        duplicate.directID = first.directID
+        XCTAssertEqual(resolve([duplicate, first]), [nil, nil])
+    }
+
+    @MainActor
+    func testUnrelatedElementCannotReplaceOccupiedIncrementalOrFocusIdentity() {
+        var first = managedWindow(cgWindowID: 8, observedOrder: 0)
+        first.element = AXUIElementCreateApplication(42)
+        var sibling = first
+        sibling.element = AXUIElementCreateApplication(43)
+        sibling.idResolutionSource = .publicHeuristic
+        let registry = WindowRegistry(inventoryProvider: { $0([first], first.element) })
+        let tracker = WindowTracker(registry: registry, focusedWindowProvider: { sibling })
+        tracker.reconcile()
+        XCTAssertFalse(tracker.upsertIncrementalWindow(sibling, event: "created", confirmsCurrentSpace: true))
+        XCTAssertNil(tracker.captureFocusedWindow(origin: "stale-sibling"))
+        XCTAssertEqual(tracker.windows.count, 1)
+        XCTAssertTrue(CFEqual(tracker.windows[0].element, first.element))
+        XCTAssertTrue(CFEqual(tracker.focusedWindow?.element, first.element))
+    }
+
+    @MainActor
+    func testEventWindowCanAcquireUniqueQuartzMatchInFullScan() throws {
+        var window = managedWindow(cgWindowID: 8, observedOrder: 0)
+        let session = UUID()
+        window.element = AXUIElementCreateApplication(42)
+        window.id = .session(processIdentifier: 42, id: session)
+        window.identity.cgWindowID = nil
+        window.identity.sessionID = session
+        window.idResolutionSource = .sessionOnly
+        let registry = WindowRegistry(inventoryProvider: { $0([window], window.element) })
+        let tracker = WindowTracker(registry: registry, runningProcessIdentifiers: { [42] })
+        XCTAssertTrue(tracker.upsertIncrementalWindow(window, event: "focus", confirmsCurrentSpace: true))
+        let raw = AXWindowSnapshot(element: window.element,
+            attributes: [kAXRoleAttribute: kAXWindowRole, kAXTitleAttribute: "Unique"], directID: nil)
+        let row: [String: Any] = [
+            kCGWindowOwnerPID as String: NSNumber(value: 42), kCGWindowNumber as String: UInt32(8),
+            kCGWindowName as String: "Unique", kCGWindowLayer as String: 0,
+            kCGWindowBounds as String: CGRect(x: 0, y: 0, width: 100, height: 100).dictionaryRepresentation
+        ]
+        func resolve(_ snapshots: [AXWindowSnapshot]) -> [ResolvedWindowID] {
+            registry.resolveInventoryIDs(snapshots, pid: 42, known: tracker.windows, onScreen: [row],
+                                         allSpaces: { XCTFail("Current Space only"); return [] })
+        }
+        var sibling = raw
+        sibling.element = AXUIElementCreateApplication(43)
+        XCTAssertEqual(resolve([raw, sibling]).map(\.windowID), [nil, nil])
+        let match = try XCTUnwrap(resolve([raw]).first)
+        XCTAssertEqual(match, ResolvedWindowID(windowID: 8, source: .publicHeuristic))
+        let original = window.id
+        window.identity.sessionID = nil
+        window.identity.cgWindowID = match.windowID
+        window.idResolutionSource = match.source
+        window.id = .quartz(processIdentifier: 42, windowNumber: 8)
+        window.isOnCurrentSpace = true
+        tracker.reconcile(resetSpaceMembership: true)
+        XCTAssertEqual(tracker.currentSpaceWindows.map(\.id), [original])
+        XCTAssertEqual(tracker.presentationID(for: original), window.id)
+        XCTAssertEqual(registry.window(cgWindowID: 8)?.identity.sessionID, session)
+    }
+
+    @MainActor
+    func testDirectIDRecoversAfterCollisionRetirementWithoutChangingSession() throws {
+        var old = managedWindow(cgWindowID: 8, observedOrder: 0)
+        old.element = AXUIElementCreateApplication(42)
+        old.idResolutionSource = .direct
+        let session = UUID()
+        var replacement = old
+        replacement.element = AXUIElementCreateApplication(43)
+        replacement.id = .session(processIdentifier: 42, id: session)
+        replacement.identity.cgWindowID = nil
+        replacement.identity.sessionID = session
+        replacement.idResolutionSource = .sessionOnly
+        let raw = AXWindowSnapshot(element: replacement.element, attributes: [kAXRoleAttribute: kAXWindowRole], directID: 8)
+        var scan = old
+        let registry = WindowRegistry(inventoryProvider: { $0([scan], scan.element) })
+        let tracker = WindowTracker(registry: registry, runningProcessIdentifiers: { [42] })
+        tracker.reconcile()
+        var discovered: [LiveWindowID] = []
+        tracker.onWindowDiscovered = { discovered.append($0.id) }
+        func scanReplacement() throws {
+            let resolution = try XCTUnwrap(registry.resolveInventoryIDs([raw], pid: 42, known: tracker.windows,
+                onScreen: [], allSpaces: { [] }).first)
+            scan = replacement
+            if let number = resolution.windowID {
+                scan.id = .quartz(processIdentifier: 42, windowNumber: number)
+                scan.identity.cgWindowID = number
+                scan.identity.sessionID = nil
+                scan.idResolutionSource = resolution.source
+            }
+            tracker.reconcile()
+        }
+        for _ in 0..<WindowAbsencePolicy().completeScansRequiredForRemoval {
+            try scanReplacement()
+            XCTAssertNil(tracker.focusedWindow?.identity.cgWindowID)
+        }
+        XCTAssertEqual(tracker.windows.map(\.id), [replacement.id])
+        var changes = 0
+        tracker.onWindowsChanged = { _ in changes += 1 }
+        for _ in 0..<2 {
+            try scanReplacement()
+            let current = try XCTUnwrap(tracker.focusedWindow)
+            XCTAssertEqual(current.id, replacement.id)
+            XCTAssertEqual(current.identity.cgWindowID, 8)
+            XCTAssertEqual(current.idResolutionSource, .direct)
+            XCTAssertTrue(current.identity.matchesSameLiveWindow(as: replacement.identity))
+            XCTAssertEqual(tracker.presentationID(for: current.id), old.id)
+            XCTAssertEqual(registry.window(cgWindowID: 8)?.id, current.id)
+        }
+        XCTAssertEqual(changes, 1)
+        XCTAssertEqual(discovered, [replacement.id])
+        XCTAssertFalse(tracker.upsertIncrementalWindow(old, event: "late-create", confirmsCurrentSpace: true))
+        XCTAssertTrue(CFEqual(tracker.window(cgWindowID: 8)?.element, replacement.element))
+    }
+
+    @MainActor
+    func testNewerMetadataInvalidatesOnlyItsOwnerWhileInventoryIsInFlight() throws {
+        var first = managedWindow(cgWindowID: 1, observedOrder: 0)
+        first.element = AXUIElementCreateApplication(42)
+        var other = managedWindow(cgWindowID: 2, observedOrder: 0)
+        other.element = AXUIElementCreateApplication(43)
+        other.identity.processIdentifier = 43
+        other.id = .quartz(processIdentifier: 43, windowNumber: 2)
+        var publish: (([ManagedWindow], AXUIElement?) -> Void)?
+        let registry = WindowRegistry(inventoryProvider: { publish = $0 })
+        let tracker = WindowTracker(registry: registry, runningProcessIdentifiers: { [42, 43] })
+        tracker.reconcile()
+        publish?([first, other], first.element)
+        tracker.reconcile()
+        let raw = AXWindowSnapshot(element: first.element, attributes: [
+            kAXRoleAttribute: kAXWindowRole, kAXTitleAttribute: "New title", kAXMinimizedAttribute: true
+        ], directID: 1)
+        let previous = try XCTUnwrap(tracker.window(cgWindowID: 1))
+        let updated = try XCTUnwrap(registry.updatingMetadata(of: previous, from: raw))
+        XCTAssertEqual(updated.spaceEpoch, previous.spaceEpoch)
+        XCTAssertEqual(updated.isOnCurrentSpace, previous.isOnCurrentSpace)
+        XCTAssertTrue(tracker.upsertIncrementalWindow(updated, event: "minimized"))
+        other.title = "Other app"
+        publish?([first, other], nil)
+        XCTAssertEqual(registry.lastScanDiagnostics.stalePIDs, [42])
+        XCTAssertEqual(tracker.window(cgWindowID: 1)?.title, "New title")
+        XCTAssertEqual(registry.window(cgWindowID: 1)?.title, "New title")
+        XCTAssertEqual(tracker.window(cgWindowID: 1)?.isMinimized, true)
+        XCTAssertEqual(tracker.window(cgWindowID: 2)?.title, "Other app")
+        XCTAssertEqual(tracker.focusedWindowID, first.id)
+        tracker.reconcile(scope: .owner(42))
+        publish?([first], first.element)
+        XCTAssertEqual(registry.lastScanDiagnostics.stalePIDs, [])
+        XCTAssertEqual(tracker.window(cgWindowID: 1)?.isMinimized, false)
+    }
+
+    @MainActor
+    func testWindowCreatedDuringScanDoesNotAccumulateAnAbsenceFromThatScan() {
+        let first = managedWindow(cgWindowID: 1, observedOrder: 0)
+        var publish: (([ManagedWindow], AXUIElement?) -> Void)?
+        let registry = WindowRegistry(inventoryProvider: { publish = $0 })
+        let tracker = WindowTracker(registry: registry, runningProcessIdentifiers: { [42] })
+        tracker.reconcile()
+        XCTAssertTrue(tracker.upsertIncrementalWindow(first, event: "created", confirmsCurrentSpace: true))
+        publish?([], nil)
+        XCTAssertEqual(tracker.lastRetainedWindowCount, 0)
+        for _ in 0..<2 {
+            tracker.reconcile()
+            publish?([], nil)
+            XCTAssertEqual(tracker.windows.count, 1)
+        }
+        tracker.reconcile()
+        publish?([], nil)
+        XCTAssertTrue(tracker.windows.isEmpty)
+    }
+
+    @MainActor
+    func testTargetedInventoryDoesNotAgeOrRediscoverOtherOwners() {
+        var first = managedWindow(cgWindowID: 1, observedOrder: 0)
+        first.element = AXUIElementCreateApplication(42)
+        first.isOnCurrentSpace = true
+        var second = managedWindow(cgWindowID: 2, observedOrder: 0)
+        second.identity.processIdentifier = 43
+        second.id = .quartz(processIdentifier: 43, windowNumber: 2)
+        second.element = AXUIElementCreateApplication(43)
+        second.isOnCurrentSpace = true
+        // Both processes intentionally share the same bundle identifier.
+        var available = [first, second]
+        let registry = WindowRegistry(inventoryProvider: { $0(available, available.first?.element) })
+        let tracker = WindowTracker(registry: registry, runningProcessIdentifiers: { [42, 43] })
+        tracker.reconcile()
+        XCTAssertEqual(tracker.focusedWindowID, first.id)
+        var discovered: [LiveWindowID] = []
+        tracker.onWindowDiscovered = { discovered.append($0.id) }
+        available = []
+        tracker.reconcile(scope: .owner(43))
+        XCTAssertEqual(tracker.lastRetainedWindowCount, 1)
+        XCTAssertEqual(tracker.focusedWindowID, first.id)
+        available = [first, second]
+        for _ in 0..<4 { tracker.reconcile(scope: .owner(42)) }
+        XCTAssertEqual(tracker.lastRetainedWindowCount, 1)
+        XCTAssertTrue(discovered.isEmpty)
+        XCTAssertEqual(Set(tracker.currentSpaceWindows.map(\.id)), [first.id, second.id])
+        available = []
+        tracker.reconcile(scope: .owner(43))
+        XCTAssertEqual(tracker.currentSpaceWindows.count, 2)
+        tracker.reconcile(scope: .owner(43))
+        XCTAssertEqual(tracker.currentSpaceWindows.map(\.id), [first.id])
+        XCTAssertEqual(tracker.focusedWindowID, first.id)
+        XCTAssertTrue(discovered.isEmpty)
+    }
+
+    @MainActor
+    func testOverlappingPIDScansMergeAndSpaceBarrierDominatesPendingScope() {
+        var publications: [([ManagedWindow], AXUIElement?) -> Void] = []
+        let registry = WindowRegistry(inventoryProvider: { publications.append($0) })
+        let tracker = WindowTracker(registry: registry)
+        var completed = 0
+        tracker.reconcile(scope: .owner(1)) { completed += 1 }
+        tracker.reconcile(scope: .owner(2)) { completed += 1 }
+        tracker.reconcile(scope: .owner(3)) { completed += 1 }
+        XCTAssertEqual(publications.count, 1)
+        publications.removeFirst()([], nil)
+        XCTAssertEqual(registry.lastScanDiagnostics.scope, .owner(1))
+        XCTAssertEqual(publications.count, 1)
+        tracker.reconcile(scope: .owner(4))
+        tracker.reconcile(resetSpaceMembership: true, scope: .owner(5)) { completed += 1 }
+        tracker.reconcile(scope: .owner(6))
+        publications.removeFirst()([], nil)
+        XCTAssertEqual(registry.lastScanDiagnostics.scope, .processes([2, 3]))
+        XCTAssertEqual(completed, 0)
+        publications.removeFirst()([], nil)
+        XCTAssertEqual(registry.lastScanDiagnostics.scope, .all)
+        XCTAssertEqual(completed, 4)
+        XCTAssertTrue(publications.isEmpty)
+        XCTAssertEqual(WindowScanScope.owner(nil), .all)
+        XCTAssertEqual(WindowScanScope.owner(-1), .all)
+    }
+
+    @MainActor
+    func testSuspectedFocusEchoRequiresExactReadAndCurrentGeneration() {
+        var active = managedWindow(cgWindowID: 1, observedOrder: 0)
+        active.element = AXUIElementCreateApplication(42)
+        let other = AXUIElementCreateApplication(43)
+        var frontmost: pid_t? = 42
+        var reads: [(AXFocusRead) -> Void] = []
+        let registry = WindowRegistry(inventoryProvider: { $0([active], active.element) },
+                                      focusedElementProvider: { reads.append($0) })
+        let tracker = WindowTracker(registry: registry, frontmostProcessIdentifier: { frontmost })
+        tracker.reconcile()
+        registry.noteFocusedWindow(active)
+        var publications: [LiveWindowID?] = []
+        tracker.onFocusChanged = { publications.append($0?.id) }
+        tracker.needsFocusConfirmation = { _ in true }
+        func notify() {
+            tracker.receiveAXNotification(name: kAXFocusedWindowChangedNotification, element: active.element,
+                                          focusRead: .window(active.element))
+        }
+        notify()
+        reads.removeFirst()(.window(other))
+        notify()
+        reads.removeFirst()(.incomplete)
+        notify()
+        frontmost = 43
+        reads.removeFirst()(.window(active.element))
+        frontmost = 42
+        notify()
+        notify()
+        reads.removeFirst()(.window(active.element))
+        XCTAssertTrue(publications.isEmpty)
+        reads.removeFirst()(.window(active.element))
+        XCTAssertEqual(publications, [active.id])
+        tracker.needsFocusConfirmation = { _ in false }
+        notify()
+        XCTAssertEqual(publications, [active.id, active.id])
+        XCTAssertTrue(reads.isEmpty)
+    }
+
+    @MainActor
+    func testNotificationWorkerRunsOffMainAndDrainsBeforeShutdown() async {
+        let first = expectation(description: "first callback")
+        let second = expectation(description: "second callback")
+        let worker = AXObserverWorker { _, _, _, _, _ in XCTFail("No live AX events expected") }
+        worker.perform(DispatchWorkItem { @Sendable in
+            XCTAssertFalse(Thread.isMainThread)
+            first.fulfill()
+        })
+        worker.perform(DispatchWorkItem { @Sendable in
+            XCTAssertFalse(Thread.isMainThread)
+            second.fulfill()
+        })
+        worker.stop()
+        await fulfillment(of: [first, second], timeout: 1, enforceOrder: true)
+    }
+
+    @MainActor
+    func testBoundedInventorySkipsQueuedWorkAfterDeadlineAndAvoidsBusyPIDOverlap() async {
+        let started = expectation(description: "only first worker runs")
+        let finished = expectation(description: "first worker returns")
+        let deadline = expectation(description: "bounded scan delivers")
+        let busy = expectation(description: "repeated scan skips busy owner")
+        let release = DispatchSemaphore(value: 0)
+        let pool = AXApplicationExecutorPool(scanTimeout: 0.1, maximumConcurrency: 1) { _, _ in
+            started.fulfill()
+            _ = release.wait(timeout: .now() + 2)
+            defer { finished.fulfill() }
+            return AXApplicationSnapshot(windows: [], focusedElement: nil)
+        }
+        let resolver = WindowIDResolver(loadPrivateSymbol: false)
+        pool.enumerateWindows(for: [42, 43], resolver: resolver) { batch in
+            XCTAssertNil(batch.snapshot(pid: 42))
+            XCTAssertNil(batch.snapshot(pid: 43))
+            deadline.fulfill()
+        }
+        await fulfillment(of: [started], timeout: 1)
+        pool.enumerateWindows(for: [42, 43], resolver: resolver) { batch in
+            XCTAssertNil(batch.snapshot(pid: 42))
+            XCTAssertNil(batch.snapshot(pid: 43))
+            busy.fulfill()
+        }
+        await fulfillment(of: [busy, deadline], timeout: 1)
+        release.signal()
+        await fulfillment(of: [finished], timeout: 1)
     }
 
     @MainActor

@@ -74,38 +74,6 @@ extension SettingsView {
         )
     }
 
-    func zonePresentationBinding(zoneID: ZoneID) -> Binding<ZonePresentationOption> {
-        Binding(
-            get: { zoneCatalog.first { $0.id == zoneID }.map(ZonePresentationOption.init) ?? .overlap },
-            set: { option in
-                for profileIndex in configuration.profiles.indices {
-                    guard let zoneIndex = configuration.profiles[profileIndex].zones.firstIndex(where: {
-                        $0.id == zoneID
-                    }) else { continue }
-                    option.apply(to: &configuration.profiles[profileIndex].zones[zoneIndex])
-                }
-                persist()
-            }
-        )
-    }
-
-    func zoneOptionBinding<Value>(zoneID: ZoneID, keyPath: WritableKeyPath<Zone, Value>, fallback: Value) -> Binding<Value> {
-        Binding(
-            get: {
-                zoneCatalog.first { $0.id == zoneID }?[keyPath: keyPath] ?? fallback
-            },
-            set: { presentation in
-                for profileIndex in configuration.profiles.indices {
-                    guard let zoneIndex = configuration.profiles[profileIndex].zones.firstIndex(where: {
-                        $0.id == zoneID
-                    }) else { continue }
-                    configuration.profiles[profileIndex].zones[zoneIndex][keyPath: keyPath] = presentation
-                }
-                persist()
-            }
-        )
-    }
-
     func hotkeyBinding<Value>(_ hotkeyIndex: Int, _ keyPath: WritableKeyPath<HotkeyBinding, Value>) -> Binding<Value> {
         Binding(
             get: { configuration.hotkeys[hotkeyIndex][keyPath: keyPath] },
@@ -206,8 +174,13 @@ extension SettingsView {
         configuration = store.loadConfiguration()
         sanitizeConfiguration()
         baselineConfiguration = configuration
-        selectedProfileID = existingProfileID(configuration.activeProfileID) ?? configuration.profiles.first?.id
+        selectActiveProfile()
         selectedHotkeyID = configuration.hotkeys.first?.id
+    }
+
+    func selectActiveProfile() {
+        let active = profileManager.selectedProfile(for: profileManager.currentSnapshot())
+        selectedProfileID = existingProfileID(active.id) ?? configuration.profiles.first?.id
         syncSelectedZoneToSelectedProfile()
     }
 
@@ -269,7 +242,8 @@ extension SettingsView {
                     tabStyle: $0.tabStyle,
                     tabBorderWidth: $0.tabBorderWidth
                 )
-            }
+            },
+            zoneAppearance: configuration.profiles.first?.zoneAppearance ?? ProfileZoneAppearance()
         )
         configuration.profiles.append(profile)
         selectedProfileID = id
@@ -360,6 +334,9 @@ extension SettingsView {
         guard zoneCatalog.count > 1 else { return }
         for profileIndex in configuration.profiles.indices {
             configuration.profiles[profileIndex].zones.removeAll { $0.id == zoneID }
+            if configuration.profiles[profileIndex].tabAppearance?.statusZoneID == zoneID {
+                configuration.profiles[profileIndex].tabAppearance?.statusZoneID = nil
+            }
             if configuration.profiles[profileIndex].mainZoneID == zoneID {
                 configuration.profiles[profileIndex].mainZoneID = configuration.profiles[profileIndex].zones.first?.id ?? .main
             }
@@ -432,14 +409,6 @@ extension SettingsView {
     func moveProfiles(from source: IndexSet, to destination: Int) {
         configuration.profiles.move(fromOffsets: source, toOffset: destination)
         persist()
-    }
-
-    func moveProfile(_ movingProfileID: String, before targetProfileID: String) {
-        guard movingProfileID != targetProfileID,
-              let sourceIndex = configuration.profiles.firstIndex(where: { $0.id == movingProfileID }),
-              let targetIndex = configuration.profiles.firstIndex(where: { $0.id == targetProfileID }) else { return }
-        let destination = sourceIndex < targetIndex ? targetIndex + 1 : targetIndex
-        moveProfiles(from: IndexSet(integer: sourceIndex), to: destination)
     }
 
     func moveZones(from source: IndexSet, to destination: Int) {

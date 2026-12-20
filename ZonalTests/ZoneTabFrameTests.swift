@@ -2,6 +2,22 @@ import XCTest
 @testable import Zonal
 
 final class ZoneTabFrameTests: XCTestCase {
+    func testWallpaperPlacementUsesTheEntireDisplayAndDesktopScalingOptions() {
+        let display = CGSize(width: 5120, height: 1440)
+        let image = CGSize(width: 1920, height: 1080)
+        var source = ZoneTabWallpaper(url: URL(fileURLWithPath: "/unused"))
+        XCTAssertEqual(source.placement(image: image, display: display),
+                       CGRect(x: 1280, y: 0, width: 2560, height: 1440))
+        source.clips = true
+        XCTAssertEqual(source.placement(image: image, display: display),
+                       CGRect(x: 0, y: -720, width: 5120, height: 2880))
+        source.scaling = .scaleAxesIndependently
+        XCTAssertEqual(source.placement(image: image, display: display), CGRect(origin: .zero, size: display))
+        source.scaling = .scaleNone
+        XCTAssertEqual(source.placement(image: image, display: display),
+                       CGRect(x: 1600, y: 180, width: 1920, height: 1080))
+    }
+
     func testTabPaddingUsesBorderOrMinimumWithoutDoubleCountingOnEveryEdge() {
         let zone = CGRect(x: -600, y: 24, width: 1000, height: 800)
         for border in [CGFloat(0), 2, 4, 7, 24] {

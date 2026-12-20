@@ -20,14 +20,15 @@ private final class BlockingPlacementAccess: AXPlacementAccess, @unchecked Senda
     var writes: [CGRect] { lock.withLock { storedWrites } }
     func prepare(_ element: AXUIElement) {}
     func frame(of element: AXUIElement) -> CGRect? { lock.withLock { storedFrame } }
-    func apply(_ frame: CGRect, container: CGRect?, to element: AXUIElement, isCurrent: () -> Bool) {
+    func apply(_ frame: CGRect, container: CGRect?, to element: AXUIElement, isCurrent: () -> Bool) -> AXPlacementWrite {
         let block = lock.withLock { let result = shouldBlock; shouldBlock = false; return result }
         if block {
             started.signal()
-            guard resume.wait(timeout: .now() + 3) == .success else { return }
+            guard resume.wait(timeout: .now() + 3) == .success else { return .failed(.cannotComplete) }
         }
-        guard isCurrent() else { return }
+        guard isCurrent() else { return .failed(.cannotComplete) }
         lock.withLock { storedFrame = frame; storedWrites.append(frame) }
+        return .resized
     }
 }
 
@@ -41,17 +42,105 @@ private final class SettlingPlacementAccess: AXPlacementAccess, @unchecked Senda
     init(deferred: Bool) { self.deferred = deferred }
     func prepare(_ element: AXUIElement) {}
     func frame(of element: AXUIElement) -> CGRect? { lock.withLock { storedFrame } }
-    func apply(_ frame: CGRect, container: CGRect?, to element: AXUIElement, isCurrent: () -> Bool) {
-        guard isCurrent() else { return }
+    func apply(_ frame: CGRect, container: CGRect?, to element: AXUIElement, isCurrent: () -> Bool) -> AXPlacementWrite {
+        guard isCurrent() else { return .failed(.cannotComplete) }
         lock.withLock {
             if deferred { pendingFrame = frame } else { storedFrame = frame }
         }
+        return .resized
     }
     func settle() {
         lock.withLock {
             waits += 1
             if let pendingFrame { storedFrame = pendingFrame }
             pendingFrame = nil
+        }
+    }
+}
+
+// AX elements are opaque keys only. Writes become observable at the shared
+// settling barrier, so verification before the barrier cannot pass by accident.
+final class BatchPlacementAccess: AXPlacementAccess, @unchecked Sendable {
+    enum Behavior { case accepts, fails, ignores, acceptsRetry, constrained, unreadable }
+    private let lock = NSLock()
+    private var frames: [ObjectIdentifier: CGRect] = [:]
+    private var pending: [ObjectIdentifier: CGRect] = [:]
+    private var behavior: [ObjectIdentifier: Behavior] = [:]
+    private var attempts: [ObjectIdentifier: Int] = [:]
+    private var scopes = 0
+    private var waits: [Int] = []
+    private var count = 0
+    private var restoreFailures: Int
+    private var enhancedUI = true
+    private var uiWrites: [Bool] = []
+    var enhancedUIWrites: [Bool] { lock.withLock { uiWrites } }
+    var pendingRestoreCount: Int { lock.withLock { enhancedUI ? 0 : 1 } }
+    var scopeCount: Int { lock.withLock { scopes } }
+    var writesAtWait: [Int] { lock.withLock { waits } }
+
+    init(restoreFailures: Int = 0) { self.restoreFailures = restoreFailures }
+
+    func job(_ number: UInt32, behavior: Behavior = .accepts) -> AXPlacementJob {
+        let element = AXUIElementCreateApplication(Int32(number + 100))
+        let job = AXPlacementJob(token: UUID(), windowID: .quartz(processIdentifier: 42, windowNumber: number),
+            pid: 42, element: element, target: CGRect(x: 0, y: 0, width: 1200, height: 600), container: nil)
+        setBehavior(behavior, for: job)
+        return job
+    }
+
+    func setBehavior(_ behavior: Behavior, for job: AXPlacementJob) {
+        lock.withLock { self.behavior[ObjectIdentifier(job.element)] = behavior }
+    }
+
+    func prepare(_ element: AXUIElement) {}
+    func frame(of element: AXUIElement) -> CGRect? {
+        lock.withLock {
+            let key = ObjectIdentifier(element)
+            if behavior[key] == .unreadable && attempts[key] != nil { return nil }
+            return frames[key] ?? CGRect(x: 0, y: 0, width: 800, height: 600)
+        }
+    }
+
+    func withBatch(pid: pid_t, needsAdjustment: () -> Bool, perform: () -> Void) -> Bool {
+        lock.withLock { scopes += 1 }
+        return AXFrameAdjustment.perform(readEnhancedUI: { lock.withLock { enhancedUI } }, writeEnhancedUI: { enabled in
+            lock.withLock {
+                uiWrites.append(enabled)
+                if enabled && restoreFailures > 0 {
+                    restoreFailures -= 1
+                    return .cannotComplete
+                }
+                enhancedUI = enabled
+                return .success
+            }
+        }, restorePending: pendingRestoreCount > 0, needsAdjustment: needsAdjustment,
+           waitForRetry: {}, adjustment: perform)
+    }
+
+    func apply(_ frame: CGRect, container: CGRect?, to element: AXUIElement,
+               isCurrent: () -> Bool) -> AXPlacementWrite {
+        guard isCurrent() else { return .failed(.cannotComplete) }
+        return lock.withLock {
+            let key = ObjectIdentifier(element)
+            count += 1
+            attempts[key, default: 0] += 1
+            if behavior[key] == .fails { return .failed(.cannotComplete) }
+            if behavior[key] == .acceptsRetry && attempts[key] == 1 { return .failed(.cannotComplete) }
+            if behavior[key] == .constrained {
+                pending[key] = CGRect(x: 0, y: 0, width: 900, height: 600)
+            } else if behavior[key] != .ignores {
+                pending[key] = frame
+            }
+            return .resized
+        }
+    }
+
+    func settle() {
+        lock.withLock {
+            waits.append(count)
+            count = 0
+            frames.merge(pending) { _, latest in latest }
+            pending.removeAll()
         }
     }
 }
@@ -315,7 +404,7 @@ final class WindowRuntimeTests: XCTestCase {
         struct RefusingAccess: AXPlacementAccess {
             func prepare(_ element: AXUIElement) {}
             func frame(of element: AXUIElement) -> CGRect? { CGRect(x: 1, y: 0, width: 100, height: 100) }
-            func apply(_ frame: CGRect, container: CGRect?, to element: AXUIElement, isCurrent: () -> Bool) {}
+            func apply(_ frame: CGRect, container: CGRect?, to element: AXUIElement, isCurrent: () -> Bool) -> AXPlacementWrite { .moved }
         }
         let completed = expectation(description: "position refusal is bounded")
         let scheduler = AXPlacementScheduler(policy: .init(settleDelay: 0, maximumWrites: 2), sink: AXPlacementResultSink { result in
@@ -498,6 +587,7 @@ final class WindowRuntimeTests: XCTestCase {
         AXFrameAdjustment.perform(readEnhancedUI: { enhanced }, writeEnhancedUI: {
             enhanced = $0
             writes.append($0)
+            return .success
         }) {
             WindowPlacementGeometry().apply(target, container: nil, readFrame: { actual },
                 setSize: { size in
@@ -515,7 +605,7 @@ final class WindowRuntimeTests: XCTestCase {
         for initial: Bool? in [false, nil] {
             var writes: [Bool] = []
             var performed = false
-            AXFrameAdjustment.perform(readEnhancedUI: { initial }, writeEnhancedUI: { writes.append($0) }) {
+            AXFrameAdjustment.perform(readEnhancedUI: { initial }, writeEnhancedUI: { writes.append($0); return .success }) {
                 performed = true
             }
             XCTAssertTrue(performed)
@@ -525,13 +615,105 @@ final class WindowRuntimeTests: XCTestCase {
 
     func testCancelledPlacementRestoresEnhancedUI() {
         var writes: [Bool] = []
-        AXFrameAdjustment.perform(readEnhancedUI: { true }, writeEnhancedUI: { writes.append($0) }) {
+        AXFrameAdjustment.perform(readEnhancedUI: { true }, writeEnhancedUI: { writes.append($0); return .success }) {
             WindowPlacementGeometry().apply(CGRect(x: 0, y: 0, width: 900, height: 700),
                 container: nil, readFrame: { nil },
                 setSize: { _ in XCTFail("Cancelled placement must not resize"); return false },
                 setPosition: { _ in XCTFail("Cancelled placement must not move") }, isCurrent: { false })
         }
         XCTAssertEqual(writes, [false, true])
+    }
+
+    func testEnhancedUIRestorationRetriesFailedReadbackAndAvoidsReusedProcess() {
+        var writes: [Bool] = []
+        var enabled = true
+        let restored = AXFrameAdjustment.perform(readEnhancedUI: { enabled }, writeEnhancedUI: {
+            writes.append($0)
+            if writes.count == 2 { return .cannotComplete }
+            enabled = $0
+            return .notImplemented
+        }, waitForRetry: {}) { XCTAssertFalse(enabled) }
+        XCTAssertTrue(restored)
+        XCTAssertEqual(writes, [false, true, true])
+        XCTAssertTrue(enabled)
+
+        var running = true
+        writes = []
+        AXFrameAdjustment.perform(readEnhancedUI: { true }, writeEnhancedUI: {
+            writes.append($0)
+            return .success
+        }, stillRunning: { running }) { running = false }
+        XCTAssertEqual(writes, [false])
+    }
+
+    func testEnhancedUIUnconfirmedRestorationIsRetriedOnLaterBatch() {
+        var enabled = true
+        var writes: [Bool] = []
+        let restored = AXFrameAdjustment.perform(readEnhancedUI: { enabled }, writeEnhancedUI: {
+            writes.append($0)
+            if !$0 { enabled = false }
+            return .success
+        }, waitForRetry: {}) {}
+        XCTAssertFalse(restored, "A successful setter alone cannot confirm restoration")
+        XCTAssertEqual(writes, [false, true, true])
+        XCTAssertTrue(AXFrameAdjustment.perform(readEnhancedUI: { enabled }, writeEnhancedUI: {
+            writes.append($0)
+            enabled = $0
+            return .success
+        }, restorePending: !restored) {})
+        XCTAssertTrue(enabled)
+        XCTAssertEqual(writes, [false, true, true, true])
+    }
+
+    func testEnhancedUIRecoversWithoutAnotherPlacementAndStopsAfterBudget() {
+        for failures in [2, 20] {
+            let access = BatchPlacementAccess(restoreFailures: failures)
+            let results = PlacementResults()
+            let scheduler = AXPlacementScheduler(policy: .init(), sink: AXPlacementResultSink { results.append($0) },
+                access: access, recoveryDelays: [0, 0], waitForSettle: { _ in access.settle() })
+            scheduler.submit(access.job(1))
+            let idle = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                scheduler.diagnosticSummary().contains("lanes=0")
+            }, object: nil)
+            wait(for: [idle], timeout: 2)
+            XCTAssertEqual(results.values.map(\.outcome), [.placed])
+            XCTAssertEqual(access.writesAtWait, [1], "Restoration must never repeat geometry writes")
+            XCTAssertEqual(access.enhancedUIWrites, [false] + Array(repeating: true, count: failures == 2 ? 3 : 6))
+            XCTAssertTrue(scheduler.diagnosticSummary().contains("pendingEnhancedUI=\(failures == 2 ? 0 : 1)"))
+        }
+    }
+
+    func testEnhancedUICancelledOrAlreadyRestoredDoesNotToggleAgain() {
+        for pending in [false, true] {
+            var active = true
+            let restored = AXFrameAdjustment.perform(readEnhancedUI: {
+                active = false
+                return true
+            }, writeEnhancedUI: { _ in XCTFail("No override needed"); return .failure },
+               restorePending: pending, needsAdjustment: { active }) {}
+            XCTAssertTrue(restored)
+        }
+    }
+
+    @MainActor
+    func testDelayedPerformanceReportCannotOverwriteNewCaptureOrClear() async {
+        let queue = DispatchQueue(label: "performance-report-test")
+        let recorder = ZonalPerformance(queue: queue)
+        let capture = PerformanceCapture(recorder: recorder)
+        for restart in [true, false] {
+            capture.start()
+            capture.stop()
+            XCTAssertFalse(recorder.isRecording)
+            XCTAssertNil(capture.report)
+            if restart { capture.start() }
+            else { capture.clear() }
+            // Wait for formatting and the corresponding main-queue publication.
+            await withCheckedContinuation { continuation in
+                queue.async { DispatchQueue.main.async { continuation.resume() } }
+            }
+            XCTAssertNil(capture.report)
+            XCTAssertEqual(recorder.isRecording, restart)
+        }
     }
 
     func testPositionOnlyPlacementSkipsSizeWritesButRealResizeDoesNot() {
@@ -575,6 +757,81 @@ final class WindowRuntimeTests: XCTestCase {
         scheduler.submit(AXPlacementJob(token: UUID(), windowID: .quartz(processIdentifier: 42, windowNumber: 1),
             pid: 42, element: AXUIElementCreateApplication(42), target: target, container: nil))
         wait(for: [completed], timeout: 2)
+    }
+
+    func testOneApplicationSharesEachRestoreWaitAndRetriesOnlyMismatches() {
+        let access = BatchPlacementAccess()
+        let jobs = [access.job(1), access.job(2), access.job(3, behavior: .acceptsRetry),
+                    access.job(4, behavior: .constrained), access.job(5, behavior: .unreadable)]
+        let completed = expectation(description: "all windows verified independently")
+        completed.expectedFulfillmentCount = jobs.count
+        let results = PlacementResults()
+        let scheduler = AXPlacementScheduler(policy: .init(), sink: AXPlacementResultSink {
+            results.append($0)
+            completed.fulfill()
+        }, access: access, waitForSettle: { _ in access.settle() })
+        scheduler.submit(jobs)
+        wait(for: [completed], timeout: 2)
+        XCTAssertEqual(access.scopeCount, 2)
+        XCTAssertEqual(access.writesAtWait, [5, 2])
+        let byToken = Dictionary(uniqueKeysWithValues: results.values.map { ($0.token, $0) })
+        XCTAssertEqual(jobs.compactMap { byToken[$0.token]?.writes }, [1, 1, 2, 2, 1])
+        XCTAssertEqual(jobs.compactMap { byToken[$0.token]?.outcome },
+                       [.placed, .placed, .placed, .constrained, .constrained])
+        XCTAssertEqual(byToken[jobs[3].token]?.learnedConstraint, WindowSizeConstraints(maximumWidth: 900))
+        XCTAssertNil(byToken[jobs[4].token]?.actual)
+    }
+
+    func testFailedResizeDoesNotPoisonNextPlacementAfterRecovery() {
+        verifyRecovery(after: .fails)
+        verifyRecovery(after: .ignores)
+    }
+
+    private func verifyRecovery(after behavior: BatchPlacementAccess.Behavior) {
+        let access = BatchPlacementAccess()
+        var job = access.job(1, behavior: behavior)
+        let results = PlacementResults()
+        let done = DispatchSemaphore(value: 0)
+        let scheduler = AXPlacementScheduler(policy: .init(), sink: AXPlacementResultSink {
+            results.append($0)
+            done.signal()
+        }, access: access, waitForSettle: { _ in access.settle() })
+        scheduler.submit(job)
+        XCTAssertEqual(done.wait(timeout: .now() + 2), .success)
+        XCTAssertNil(results.values.first?.learnedConstraint)
+        access.setBehavior(.accepts, for: job)
+        job.token = UUID()
+        scheduler.submit(job)
+        XCTAssertEqual(done.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(results.values.map(\.writes), [2, 1])
+        XCTAssertEqual(results.values.map(\.outcome), [.constrained, .placed])
+        XCTAssertEqual(results.values.last?.actual, job.target)
+    }
+
+    func testCancellationDuringSharedWaitLeavesOtherWindowVerified() {
+        let access = BatchPlacementAccess()
+        let jobs = [access.job(1, behavior: .constrained), access.job(2)]
+        let started = DispatchSemaphore(value: 0)
+        let resume = DispatchSemaphore(value: 0)
+        let results = PlacementResults()
+        let completed = expectation(description: "cancelled and remaining windows")
+        completed.expectedFulfillmentCount = 2
+        let scheduler = AXPlacementScheduler(policy: .init(), sink: AXPlacementResultSink {
+            results.append($0)
+            completed.fulfill()
+        }, access: access, waitForSettle: { _ in
+            started.signal()
+            _ = resume.wait(timeout: .now() + 2)
+            access.settle()
+        })
+        scheduler.submit(jobs)
+        XCTAssertEqual(started.wait(timeout: .now() + 2), .success)
+        scheduler.cancel(windowID: jobs[0].windowID, forgetConstraint: true)
+        resume.signal()
+        wait(for: [completed], timeout: 2)
+        XCTAssertEqual(access.writesAtWait, [2])
+        XCTAssertEqual(results.values.first { $0.token == jobs[0].token }?.outcome, .superseded)
+        XCTAssertEqual(results.values.first { $0.token == jobs[1].token }?.outcome, .placed)
     }
 
     func testPlacementSchedulerSupersedesRunningAndQueuedJobs() {
@@ -624,14 +881,7 @@ final class WindowRuntimeTests: XCTestCase {
         access.resume.signal()
         wait(for: [completed], timeout: 3)
         XCTAssertTrue(access.writes.isEmpty)
-        var memory = WindowConstraintMemory()
-        let requested = CGRect(x: 0, y: 0, width: 100, height: 100)
-        let actual = CGRect(x: 0, y: 0, width: 300, height: 200)
-        _ = memory.observe(windowID: id, requested: requested, actual: actual)
-        _ = memory.observe(windowID: id, requested: requested, actual: actual)
-        memory.retain([])
-        XCTAssertEqual(memory.reachableSize(for: id, requested: requested.size), requested.size)
-        XCTAssertNil(memory.observe(windowID: id, requested: requested, actual: actual))
+        XCTAssertTrue(scheduler.diagnosticSummary().contains("learnedConstraints=0"))
     }
 
     func testBlockedApplicationDoesNotBlockAnotherPlacementLane() {

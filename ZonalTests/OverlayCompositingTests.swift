@@ -19,20 +19,41 @@ final class OverlayCompositingTests: XCTestCase {
         let frame = CGRect(x: 0, y: 0, width: 1920, height: 1080)
         let builtIn = DisplaySnapshot.Display(id: 1, frame: frame, visibleFrame: frame, scale: 2,
                                               name: "Built-in", isBuiltIn: true)
-        let external = DisplaySnapshot.Display(id: 2, frame: frame, visibleFrame: frame, scale: 1,
+        let externalFrame = CGRect(x: 1920, y: 0, width: 2560, height: 1080)
+        let external = DisplaySnapshot.Display(id: 2, frame: externalFrame, visibleFrame: externalFrame, scale: 1,
                                                 name: "External Display")
         config.profiles[0].setupBindings = [builtIn, external].map {
             profileManager.setupBinding(for: DisplaySnapshot(displays: [$0]))
         }
         config.profiles[0].displayRoles = profileManager.roles(for: DisplaySnapshot(displays: [builtIn]))
+        let snapshot = DisplaySnapshot(displays: [builtIn, external])
+        var dual = config.profiles[0]
+        dual.id = "dual"
+        dual.name = "Dual Display"
+        dual.setupBindings = [profileManager.setupBinding(for: snapshot)]
+        dual.displayRoles = profileManager.roles(for: snapshot)
+        dual.zones[0].displayRoleID = dual.displayRoles[0].id
+        dual.zones[0].frame = NormalizedFrame(x: 0, y: 0, width: 0.55, height: 0.50)
+        dual.zones.append(Zone(id: .right, name: "Reference", frame: NormalizedFrame(x: 0, y: 0.50, width: 0.55, height: 0.50), displayRoleID: dual.displayRoles[0].id))
+        dual.zones.append(Zone(id: .left, name: "Notes", frame: .full, displayRoleID: dual.displayRoles[1].id))
+        dual.zoneAppearance = ProfileZoneAppearance(presentation: .tabFrame, tabBorderWidth: 4)
+        dual.tabAppearance = ProfileTabAppearance(
+            edge: .top, showsNames: true, overlappingTabs: .zoneShortcuts, showsClock: true,
+            systemControls: SystemControlSettings(isEnabled: true, items: [.network])
+        )
+        config.profiles.append(dual)
         config.windowDefaultZoneRules = [WindowDefaultZoneRule(bundleIdentifier: "com.apple.finder", zoneID: config.profiles[0].mainZoneID)]
         config.excludedBundleIdentifiers = ["com.apple.Safari"]
         XCTAssertTrue(store.saveConfiguration(config))
         let output = URL(fileURLWithPath: "/tmp/zonal-settings-previews", isDirectory: true)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-        for section in SettingsSection.allCases {
-            let host = NSHostingView(rootView: SettingsView(store: store, initialSection: section))
-            host.frame = CGRect(x: 0, y: 0, width: 1100, height: section == .general ? 1800 : 780)
+        let previews = SettingsSection.allCases.map { ($0, $0.rawValue) } + [(.profiles, "profiles-compact")]
+        for (section, filename) in previews {
+            let host = NSHostingView(rootView: SettingsView(store: store, initialSection: section,
+                displayProvider: FixedDisplayProvider(snapshot: snapshot)))
+            let compact = filename.hasSuffix("-compact")
+            let height: CGFloat = filename == "general" || filename == "profiles" ? 1800 : compact ? 620 : 780
+            host.frame = CGRect(x: 0, y: 0, width: compact ? 980 : 1100, height: height)
             let window = NSWindow(contentRect: host.frame, styleMask: [.titled], backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.contentView = host
@@ -41,7 +62,7 @@ final class OverlayCompositingTests: XCTestCase {
             host.layoutSubtreeIfNeeded()
             let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
             host.cacheDisplay(in: host.bounds, to: bitmap)
-            try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: output.appendingPathComponent("\(section.rawValue).png"))
+            try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: output.appendingPathComponent("\(filename).png"))
             window.close()
         }
         let inspector = NSHostingView(rootView: ScrollView {
@@ -530,14 +551,11 @@ final class OverlayCompositingTests: XCTestCase {
                      windowFrame: screen.frame, dropIntent: .zoneFit(zone.zoneID))
         defer { overlay.hide() }
         try await Task.sleep(for: .milliseconds(500))
-        let capture = Process()
-        capture.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        capture.arguments = ["-x", "/tmp/zonal-drag-ui-live.png"]
-        try capture.run()
-        capture.waitUntilExit()
-        guard capture.terminationStatus == 0 else {
-            throw XCTSkip("Runtime visual inspection blocked: desktop capture is unavailable.")
-        }
+        let windows = NSApp.windows.filter { $0.isVisible && $0.contentView is NSHostingView<HotZoneOverlayView> }
+        XCTAssertEqual(windows.count, 1)
+        let capture = try await FixtureWindowCapture.image(windows: [background] + windows, on: screen, rect: bounds)
+        try XCTUnwrap(capture.representation(using: .png, properties: [:]))
+            .write(to: URL(fileURLWithPath: "/tmp/zonal-drag-ui-live.png"))
     }
 
     private final class RadiusQueries: @unchecked Sendable {
@@ -562,6 +580,40 @@ final class OverlayCompositingTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertEqual(controller.cornerRadii[key], radius)
+    }
+
+    func testInitialZeroRadiusIsRecheckedOnceIncludingForSquareWindows() async throws {
+        for settled: CGFloat in [16, 0] {
+            let queries = RadiusQueries()
+            let key = OutlineWindowKey(pid: 42, number: 1)
+            let controller = ActiveWindowOutlineController(store: PersistenceStore(
+                supportDirectory: URL(fileURLWithPath: "/tmp/unused-outline-test-\(UUID())")
+            ), radiusQuery: { number in queries.record(number) == 1 ? 0 : settled },
+            visibleFramesProvider: { [key: CGRect(x: 0, y: 30, width: 800, height: 600)] })
+            let window = managedWindow(cgWindowID: 1, observedOrder: 0)
+            controller.prewarm(windows: [window])
+            try await waitForRadius(10, key: key, controller: controller)
+            controller.prewarm(windows: [window])
+            try await waitForRadius(settled, key: key, controller: controller)
+            XCTAssertEqual(queries.numbers, [1, 1])
+            XCTAssertFalse(queries.ranOnMain)
+        }
+    }
+
+    func testStoppingOutlineDiscardsProvisionalRadiusBeforeRestart() async throws {
+        let key = OutlineWindowKey(pid: 42, number: 1)
+        let queries = RadiusQueries()
+        let controller = ActiveWindowOutlineController(store: PersistenceStore(
+            supportDirectory: URL(fileURLWithPath: "/tmp/unused-outline-test-\(UUID())")
+        ), radiusQuery: { number in queries.record(number) == 1 ? 0 : 16 },
+        visibleFramesProvider: { [key: CGRect(x: 0, y: 30, width: 800, height: 600)] })
+        let window = managedWindow(cgWindowID: 1, observedOrder: 0)
+        controller.prewarm(windows: [window])
+        try await waitForRadius(10, key: key, controller: controller)
+        controller.stop()
+        XCTAssertNil(controller.cornerRadii[key])
+        controller.prewarm(windows: [window])
+        try await waitForRadius(16, key: key, controller: controller)
     }
 
     func testPrewarmQueriesVisibleWindowsOffMainOnlyOnceWithoutActivatingThem() async throws {
@@ -802,6 +854,9 @@ final class OverlayCompositingTests: XCTestCase {
         let outset = OutlineStrokeGeometry.effectOutset(for: 4)
         let panelFrame = frame.insetBy(dx: -outset, dy: -outset)
         let view = ActiveWindowOutlineView(frame: CGRect(origin: .zero, size: panelFrame.size))
+        // Let WindowServer publish the target's settled shape before drawing
+        // this isolated view. The controller's transient zero is tested above.
+        try await Task.sleep(for: .milliseconds(250))
         view.cornerRadius = WindowCornerRadiusReader().radius(for: UInt32(settings.windowNumber)) ?? 10
         view.strokeColor = .white
         view.strokeWidth = 4
@@ -813,18 +868,19 @@ final class OverlayCompositingTests: XCTestCase {
         XCTAssertFalse(panel.isOpaque)
         XCTAssertFalse(panel.hasShadow)
         XCTAssertEqual(panel.backgroundColor, .clear)
+        let priorPanels = Set(NSApp.windows.map(\.windowNumber))
         let hud = WindowActionNotificationController(store: store)
         hud.show(WindowActionNotification(title: "Overlay preview", detail: "Check rounded corners and the soft shadow",
                                     symbolName: "checkmark", tone: .success, actionTitle: "Undo"), onAction: nil)
         defer { hud.hide() }
         try await Task.sleep(for: .milliseconds(500))
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-        process.arguments = ["-x", "/tmp/zonal-overlay-compositing.png"]
-        try process.run()
-        process.waitUntilExit()
-        guard process.terminationStatus == 0 else {
-            throw XCTSkip("Live visual inspection blocked: the desktop or Screen Recording permission is unavailable.")
+        let feedback = NSApp.windows.filter {
+            $0.isVisible && $0 is NSPanel && $0.level == .floating && !priorPanels.contains($0.windowNumber)
         }
+        guard feedback.count == 1 else { return XCTFail("No unique feedback panel") }
+        let image = try await FixtureWindowCapture.image(windows: [background, settings, panel] + feedback,
+            on: screen, rect: CGRect(origin: .zero, size: screen.frame.size))
+        try XCTUnwrap(image.representation(using: .png, properties: [:]))
+            .write(to: URL(fileURLWithPath: "/tmp/zonal-overlay-compositing.png"))
     }
 }
