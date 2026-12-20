@@ -843,7 +843,7 @@ final class ZoneTabPrototypeRenderingTests: XCTestCase {
                 wallpaper: wallpaper).presentationParts()
         }
         let size = CGSize(width: frame.width, height: 92)
-        func scene(swapped: Bool) -> some View {
+        func scene(swapped: Bool, reduceTransparency: Bool = false) -> some View {
             ZStack(alignment: .topLeading) {
                 Color(red: 0.12, green: 0.55, blue: 0.54)
                 ForEach(zones.indices, id: \.self) { i in
@@ -863,10 +863,13 @@ final class ZoneTabPrototypeRenderingTests: XCTestCase {
             }
             .frame(width: size.width, height: size.height, alignment: .topLeading)
             .clipped()
+            // The runner's accessibility preference can otherwise hide the wallpaper.
+            .environment(\._accessibilityReduceTransparency, reduceTransparency)
         }
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
             let original = try render(scene(swapped: false), size: size, appearance: appearance)
             let swapped = try render(scene(swapped: true), size: size, appearance: appearance)
+            let reduced = try render(scene(swapped: false, reduceTransparency: true), size: size, appearance: appearance)
             func pixel(_ bitmap: NSBitmapImageRep, _ x: Int, _ y: Int) throws -> NSColor {
                 try XCTUnwrap(bitmap.colorAt(x: x * bitmap.pixelsWide / Int(size.width),
                                              y: y * bitmap.pixelsHigh / Int(size.height))?.usingColorSpace(.sRGB))
@@ -882,6 +885,12 @@ final class ZoneTabPrototypeRenderingTests: XCTestCase {
             }
             let left = try pixel(original, 220, 24)
             let right = try pixel(original, 670, 24)
+            for x in [220, 670] {
+                let neutral = try pixel(reduced, x, 24)
+                XCTAssertEqual(neutral.redComponent, neutral.blueComponent, accuracy: 2 / 255)
+                XCTAssertEqual(neutral.redComponent, neutral.greenComponent, accuracy: 2 / 255)
+                XCTAssertEqual(neutral.alphaComponent, 1, accuracy: 1 / 255)
+            }
             XCTAssertGreaterThan(left.blueComponent - left.redComponent, 0.08)
             XCTAssertGreaterThan(right.redComponent - right.blueComponent, 0.08)
             // Both sides of the JPEG's sharp boundary must be softened.
